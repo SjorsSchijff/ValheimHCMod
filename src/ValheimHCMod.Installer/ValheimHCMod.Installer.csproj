@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- .NET Framework 4.8 is part of Windows 10 and 11, so the .exe needs no runtime and stays a single file. -->
+    <TargetFramework>net48</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>ValheimHCMod-Setup</AssemblyName>
+    <RootNamespace>ValheimHCMod.Installer</RootNamespace>
+    <AssemblyTitle>ValheimHCMod Setup</AssemblyTitle>
+    <Product>ValheimHCMod Setup</Product>
+    <!-- Always the version of the mod it installs. -->
+    <Version>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)..\ValheimHCMod\ValheimHCMod.csproj')), '&lt;Version&gt;(.*?)&lt;/Version&gt;').Groups[1].Value)</Version>
+    <LangVersion>12.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <GenerateResourceUsePreserializedResources>false</GenerateResourceUsePreserializedResources>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\setup.ico</ApplicationIcon>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
+    <GenerateSupportedRuntime>false</GenerateSupportedRuntime>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.Windows.Forms" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Build order only: the built plugin is embedded below. -->
+    <ProjectReference Include="..\ValheimHCMod\ValheimHCMod.csproj" ReferenceOutputAssembly="false" />
+    <Compile Include="..\ValheimHCMod\Core\OriginConstants.cs" LinkBase="Core" />
+    <EmbeddedResource Include="..\ValheimHCMod\bin\$(Configuration)\ValheimHCMod.dll" LogicalName="ValheimHCMod.dll" />
+    <EmbeddedResource Include="Assets\BepInExPack_Valheim-5.4.2360.zip" LogicalName="BepInExPack.zip" />
+    <EmbeddedResource Include="Assets\RULES.txt" LogicalName="RULES.txt" />
+    <EmbeddedResource Include="Assets\THIRD-PARTY-NOTICES.txt" LogicalName="THIRD-PARTY-NOTICES.txt" />
+  </ItemGroup>
+
+</Project>

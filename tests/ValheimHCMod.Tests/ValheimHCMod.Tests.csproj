@@ -19,6 +19,8 @@
     <ProjectReference Include="..\..\src\ValheimHCMod\ValheimHCMod.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" />
     <AssemblyMetadata Include="PluginDll" Value="$(MSBuildThisFileDirectory)..\..\src\ValheimHCMod\bin\$(Configuration)\ValheimHCMod.dll" />
     <Compile Include="..\..\src\ValheimHCMod\Core\*.cs" LinkBase="Core" />
+    <Compile Include="..\..\src\ValheimHCMod.Installer\Setup\*.cs;..\..\src\ValheimHCMod.Installer\RuleText.cs" LinkBase="Installer" />
+    <AssemblyMetadata Include="InstallerAssets" Value="$(MSBuildThisFileDirectory)..\..\src\ValheimHCMod.Installer\Assets" />
   </ItemGroup>
 
 </Project>

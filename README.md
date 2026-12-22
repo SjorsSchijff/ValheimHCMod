@@ -20,19 +20,22 @@ A **BepInEx 5** mod for Valheim 1.0 (server + client) that stamps items with a *
 
 ## Installation
 
-### Option 1: Transparent Guided Installer (Recommended)
-Run `./installer/package-release.sh` to create a shareable `dist/ValheimHCMod-v<version>.zip` bundle, or run the plain-text installer directly:
+### Windows players: the installer (Recommended)
+Send players `ValheimHCMod-Setup-v<version>.exe` (built by `./installer/package-release.sh` into `dist/`). It is a single file that needs nothing else, and it:
 
-- **Windows:** Double-click `installer/Install-ValheimHCMod.bat` (runs `Install-ValheimHCMod.ps1`)
-- **macOS / Linux:** Run `./installer/install-valheim-hc-mod.sh`
+1. Shows what gets installed and what the mod does.
+2. Shows the server rules, which players confirm they have read.
+3. Finds Valheim in Steam and in r2modman, Thunderstore Mod Manager and Gale profiles, and lists every file it will write before anything changes.
+4. Installs the mod, plus BepInExPack_Valheim if it is missing, incomplete or out of date in the game folder. Existing BepInEx settings and other mods are kept. In a mod-manager profile, only the mod is installed.
 
-The installer walks the user through 4 transparent steps:
-1. Explains in plain English what the mod does (and what it does **not** do).
-2. Prints the source `ValheimHCMod.dll` size and SHA-256 checksum.
-3. Auto-detects Steam Valheim, Dedicated Server, r2modman, and Thunderstore profiles (plus manual path entry) and checks for BepInEx.
-4. Displays the exact destination path before writing anything, asks for explicit confirmation, verifies the SHA-256 hash after copying, and supports clean uninstallation.
+Run it again to reinstall or remove the mod. The `.exe` is not code-signed, so Windows SmartScreen may warn about it: choose **More info > Run anyway**.
 
-### Option 2: Manual Install
+**The rules** are in `src/ValheimHCMod.Installer/Assets/RULES.txt` and describe the default settings. If you change the server's config or have extra house rules, edit that file and rebuild.
+
+### macOS / Linux
+Install BepInExPack_Valheim, then run `./installer/install-valheim-hc-mod.sh`. It shows the destination and SHA-256 checksum and asks for confirmation first.
+
+### Servers and manual install
 1. Install **BepInExPack_Valheim** on **both** the server and all connecting clients.
 2. Copy the built `ValheimHCMod.dll` into `BepInEx/plugins/ValheimHCMod/ValheimHCMod.dll` on the server and each client.
 3. Start the server once to generate `BepInEx/config/com.valheimhcmod.worldorigin.cfg`.
@@ -61,6 +64,9 @@ The installer walks the user through 4 transparent steps:
 ```bash
 # Build Release plugin DLL -> src/ValheimHCMod/bin/Release/ValheimHCMod.dll
 dotnet build src/ValheimHCMod/ValheimHCMod.csproj -c Release
+
+# Build the Windows installer (works on macOS/Linux too) and the release files in dist/
+./installer/package-release.sh
 
 # Run unit tests
 dotnet test tests/ValheimHCMod.Tests/ValheimHCMod.Tests.csproj

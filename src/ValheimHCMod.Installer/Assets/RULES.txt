@@ -1,0 +1,18 @@
+# Server rules shown in the installer. Edit this file, then run installer/package-release.sh.
+# A line starting with "*" is the title of a rule; the lines below it are its explanation.
+# These match the mod's default settings. Change them if you change the server's config.
+
+* Start with a new character
+The first time you join, none of your skills may be above level 1.
+
+* Only bring items from this server
+Gear and food made in another world are not allowed. If you carry any when you join, you can't get in.
+
+* Only train your skills on this server
+The server remembers your skill levels. If they went up somewhere else, for example on a training dummy in your own world, that character is blocked.
+
+* Everyone hears about visits to other worlds
+If your character has been in another world, everyone on the server gets an alert when you join, even if your items are fine.
+
+* What happens if you're blocked
+The game shows which items or skills are the problem. Your character is not changed or saved over.
