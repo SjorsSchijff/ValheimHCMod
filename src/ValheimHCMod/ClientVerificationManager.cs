@@ -1,0 +1,521 @@
+using System;
+using System.Collections.Generic;
+using ValheimHCMod.Core;
+
+namespace ValheimHCMod
+{
+    public static class ClientVerificationManager
+    {
+        private sealed class PendingStampRequest
+        {
+            public WeakReference<ItemDrop.ItemData> ItemRef { get; }
+            public string CanonicalItemId { get; }
+            public long CrafterId { get; }
+
+            public PendingStampRequest(ItemDrop.ItemData item, string canonicalItemId, long crafterId)
+            {
+                ItemRef = new WeakReference<ItemDrop.ItemData>(item);
+                CanonicalItemId = canonicalItemId;
+                CrafterId = crafterId;
+            }
+        }
+
+        private static readonly Dictionary<int, PendingStampRequest> PendingStamps = new Dictionary<int, PendingStampRequest>();
+        private static int _nextStampRequestId = 1;
+
+        public static bool ServerHasMod { get; private set; }
+        public static long ActiveWorldUid { get; private set; }
+        public static VerificationScope ActiveScope { get; private set; } = VerificationScope.CraftedOnly;
+        public static bool IsVerified { get; private set; }
+        public static bool IsAwaitingVerification { get; private set; }
+        public static bool VerificationSubmitted { get; private set; }
+        public static bool ClientHelloSent { get; private set; }
+        public static string ServerNonce { get; private set; } = string.Empty;
+
+        /// <summary>
+        /// Survives scene transition back to FejdStartup so the connection-failed dialog can display it.
+        /// </summary>
+        public static string? PendingDisconnectMessage { get; set; }
+
+        public static bool CanStampItems
+        {
+            get
+            {
+                if (ZNet.instance == null)
+                    return false;
+
+                if (ZNet.instance.IsServer())
+                    return true;
+
+                return ServerHasMod && IsVerified;
+            }
+        }
+
+        public static void ResetSession()
+        {
+            ServerHasMod = false;
+            ActiveWorldUid = 0;
+            ActiveScope = Plugin.ModConfig.Scope.Value;
+            IsVerified = false;
+            IsAwaitingVerification = false;
+            VerificationSubmitted = false;
+            ClientHelloSent = false;
+            ServerNonce = string.Empty;
+            PendingStamps.Clear();
+        }
+
+        public static void OnNewClientConnection(ZNetPeer serverPeer)
+        {
+            if (serverPeer?.m_rpc == null)
+                return;
+
+            ResetSession();
+
+            serverPeer.m_rpc.Register<ZPackage>(OriginConstants.RpcServerHello, RPC_ServerHello);
+            serverPeer.m_rpc.Register<ZPackage>(OriginConstants.RpcVerifyResult, RPC_VerifyResult);
+            serverPeer.m_rpc.Register<ZPackage>(OriginConstants.RpcStampResponse, RPC_StampResponse);
+
+            EnsureClientHelloSent(serverPeer.m_rpc);
+        }
+
+        public static void EnsureClientHelloSent(ZRpc? rpc)
+        {
+            if (rpc == null || ClientHelloSent)
+                return;
+
+            var pkg = new ZPackage();
+            pkg.Write(OriginConstants.ProtocolVersion);
+            pkg.Write(OriginConstants.PluginVersion);
+            rpc.Invoke(OriginConstants.RpcClientHello, pkg);
+            ClientHelloSent = true;
+        }
+
+        public static void OnLocalPlayerSpawned(Player player)
+        {
+            if (player == null || ZNet.instance == null || Game.instance == null)
+                return;
+
+            if (ZNet.instance.IsServer())
+            {
+                HandleHostSpawn(player);
+                return;
+            }
+
+            if (!ServerHasMod)
+            {
+                // Connected to a server that does not run ValheimHCMod; stay inactive.
+                IsVerified = true;
+                IsAwaitingVerification = false;
+                return;
+            }
+
+            if (IsVerified || VerificationSubmitted)
+                return;
+
+            VerificationSubmitted = true;
+            IsAwaitingVerification = true;
+            SubmitInventoryToServer(player);
+        }
+
+        public static void RequestStampForItem(ItemDrop.ItemData? item)
+        {
+            if (item == null || ZNet.instance == null)
+                return;
+
+            if (!CanStampItems)
+                return;
+
+            // Never overwrite an existing stamp from a different world.
+            if (ItemStampHelper.TryReadStamp(item, out long existingWorldUid, out string existingSig))
+            {
+                if (existingWorldUid != 0 && ActiveWorldUid != 0 && existingWorldUid != ActiveWorldUid)
+                {
+                    Plugin.Log.LogWarning(
+                        $"Refusing to overwrite foreign world stamp ({existingWorldUid}) on {ItemStampHelper.GetCanonicalItemId(item)}.");
+                    return;
+                }
+
+                if (existingWorldUid == ActiveWorldUid && !string.IsNullOrEmpty(existingSig))
+                    return;
+            }
+
+            if (ZNet.instance.IsServer())
+            {
+                ActiveWorldUid = ZNet.instance.GetWorldUID();
+                if (ServerVerificationManager.SignItemForHost(item))
+                {
+                    Player.m_localPlayer?.GetInventory()?.Changed();
+                }
+                return;
+            }
+
+            ZRpc? serverRpc = ZNet.instance.GetServerRPC();
+            if (serverRpc == null)
+                return;
+
+            int requestId = _nextStampRequestId++;
+            string canonicalId = ItemStampHelper.GetCanonicalItemId(item);
+            PendingStamps[requestId] = new PendingStampRequest(item, canonicalId, item.m_crafterID);
+
+            var pkg = new ZPackage();
+            pkg.Write(requestId);
+            pkg.Write(canonicalId);
+            pkg.Write(item.m_crafterID);
+            serverRpc.Invoke(OriginConstants.RpcRequestStamp, pkg);
+        }
+
+        private static void HandleHostSpawn(Player player)
+        {
+            long worldUid = ZNet.instance.GetWorldUID();
+            ActiveWorldUid = worldUid;
+            ActiveScope = Plugin.ModConfig.Scope.Value;
+
+            if (IsVerified)
+                return;
+
+            var signer = ServerVerificationManager.GetOrInitSigner(out worldUid);
+            var skillStore = ServerVerificationManager.GetOrInitSkillStore(out _);
+            if (!Plugin.ModConfig.Enabled.Value || signer == null || skillStore == null || worldUid == 0)
+            {
+                IsVerified = true;
+                IsAwaitingVerification = false;
+                return;
+            }
+
+            long playerId = ResolvePlayerId(player);
+            string hostName = player.GetPlayerName() ?? "Host";
+            var records = BuildInventoryRecords(player);
+            var visitedWorlds = ReadVisitedWorldUids();
+            var skills = ItemStampHelper.BuildSkillEntries(player);
+            var policy = Plugin.ModConfig.BuildPolicy();
+
+            var itemValidator = new InventoryOriginValidator(worldUid, signer, policy);
+            var itemResult = itemValidator.Validate(records, visitedWorlds);
+
+            var skillValidator = new SkillProgressionValidator(skillStore, policy);
+            var skillResult = skillValidator.Validate(playerId, skills);
+
+            if (Plugin.ModConfig.AnnounceForeignWorldVisitors.Value)
+            {
+                if (!skillResult.Allowed && Plugin.ModConfig.EnforceOnHost.Value)
+                {
+                    ServerVerificationManager.BroadcastForeignWorldShout(
+                        hostName,
+                        player.transform.position,
+                        skillResult.BuildSkillTamperShout(hostName));
+                }
+                else if (itemResult.HasForeignWorldHistory)
+                {
+                    ServerVerificationManager.BroadcastForeignWorldShout(
+                        hostName,
+                        player.transform.position,
+                        itemResult.BuildForeignWorldShout(hostName));
+                }
+            }
+
+            if (!Plugin.ModConfig.EnforceOnHost.Value)
+            {
+                skillStore.SaveSnapshot(playerId, hostName, skills);
+                IsVerified = true;
+                IsAwaitingVerification = false;
+                return;
+            }
+
+            if (!itemResult.Allowed || !skillResult.Allowed)
+            {
+                var reasons = new List<string>();
+                if (!itemResult.Allowed) reasons.Add(itemResult.BuildUserFacingReason());
+                if (!skillResult.Allowed) reasons.Add(skillResult.BuildUserFacingReason());
+                string reason = string.Join("\n\n", reasons);
+                Plugin.Log.LogWarning($"Host denied access by EnforceOnHost: {reason}");
+                DenyLocalClient(reason);
+                return;
+            }
+
+            ApplyGrandfatherGrants(player.GetInventory(), itemResult.GrandfatherGrants);
+            skillStore.SaveSnapshot(playerId, hostName, skills);
+            IsVerified = true;
+            IsAwaitingVerification = false;
+            PendingDisconnectMessage = null;
+        }
+
+        public static void SyncCurrentSkillsToServer(Player? player, string trigger)
+        {
+            if (player == null || ZNet.instance == null)
+                return;
+
+            if (!IsVerified)
+                return;
+
+            if (ZNet.instance.IsServer())
+            {
+                ServerVerificationManager.SaveHostSkills(player);
+                return;
+            }
+
+            if (!ServerHasMod)
+                return;
+
+            ZRpc? serverRpc = ZNet.instance.GetServerRPC();
+            if (serverRpc == null)
+                return;
+
+            long playerId = ResolvePlayerId(player);
+            if (playerId == 0)
+                return;
+
+            var skills = ItemStampHelper.BuildSkillEntries(player);
+            var pkg = new ZPackage();
+            pkg.Write(playerId);
+            pkg.Write(player.GetPlayerName() ?? string.Empty);
+            pkg.Write(trigger ?? "sync");
+            ItemStampHelper.SerializeSkills(pkg, skills);
+
+            serverRpc.Invoke(OriginConstants.RpcSyncSkills, pkg);
+        }
+
+        private static long ResolvePlayerId(Player player)
+        {
+            long id = player.GetPlayerID();
+            if (id == 0 && Game.instance?.GetPlayerProfile() != null)
+            {
+                id = Game.instance.GetPlayerProfile().GetPlayerID();
+            }
+            return id;
+        }
+
+        private static void SubmitInventoryToServer(Player player)
+        {
+            ZRpc? serverRpc = ZNet.instance?.GetServerRPC();
+            if (serverRpc == null)
+                return;
+
+            long playerId = ResolvePlayerId(player);
+            var records = BuildInventoryRecords(player);
+            var visitedWorlds = ReadVisitedWorldUids();
+            var skills = ItemStampHelper.BuildSkillEntries(player);
+
+            var pkg = new ZPackage();
+            pkg.Write(ServerNonce);
+            pkg.Write(playerId);
+            pkg.Write(player.GetPlayerName() ?? string.Empty);
+            ItemStampHelper.SerializeRecords(pkg, records);
+
+            pkg.Write(visitedWorlds.Count);
+            foreach (long uid in visitedWorlds)
+            {
+                pkg.Write(uid);
+            }
+
+            ItemStampHelper.SerializeSkills(pkg, skills);
+
+            Plugin.Log.LogInfo(
+                $"Submitting {records.Count} inventory item(s) and {skills.Count} skill(s) to server for HC verification.");
+            serverRpc.Invoke(OriginConstants.RpcVerifyInventory, pkg);
+        }
+
+        private static List<ItemOriginRecord> BuildInventoryRecords(Player player)
+        {
+            var records = new List<ItemOriginRecord>();
+            Inventory? inv = player.GetInventory();
+            if (inv == null)
+                return records;
+
+            List<ItemDrop.ItemData> allItems = inv.GetAllItems();
+            for (int i = 0; i < allItems.Count; i++)
+            {
+                records.Add(ItemStampHelper.ToOriginRecord(allItems[i], i));
+            }
+            return records;
+        }
+
+        private static List<long> ReadVisitedWorldUids()
+        {
+            var result = new List<long>();
+            PlayerProfile? profile = Game.instance?.GetPlayerProfile();
+            if (profile?.m_worldData == null)
+                return result;
+
+            foreach (long uid in profile.m_worldData.Keys)
+            {
+                result.Add(uid);
+            }
+            return result;
+        }
+
+        private static void RPC_ServerHello(ZRpc rpc, ZPackage pkg)
+        {
+            try
+            {
+                int protocolVersion = pkg.ReadInt();
+                long worldUid = pkg.ReadLong();
+                var scope = (VerificationScope)pkg.ReadInt();
+                _ = pkg.ReadBool(); // grandfather flag (informational)
+                string nonce = pkg.ReadString();
+
+                ServerHasMod = true;
+                ActiveWorldUid = worldUid;
+                ActiveScope = scope;
+                ServerNonce = nonce;
+
+                Plugin.Log.LogInfo(
+                    $"Server has {OriginConstants.PluginName} (proto {protocolVersion}, world {worldUid}, scope {scope}).");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogError($"Failed to parse ServerHello: {ex.Message}");
+            }
+        }
+
+        private static void RPC_VerifyResult(ZRpc rpc, ZPackage pkg)
+        {
+            try
+            {
+                bool allowed = pkg.ReadBool();
+                string reason = pkg.ReadString();
+                int grantCount = pkg.ReadInt();
+
+                var grants = new List<GrandfatherGrant>(grantCount > 0 && grantCount < 10000 ? grantCount : 0);
+                for (int i = 0; i < grantCount; i++)
+                {
+                    grants.Add(new GrandfatherGrant
+                    {
+                        InventoryIndex = pkg.ReadInt(),
+                        CanonicalItemId = pkg.ReadString(),
+                        CrafterId = pkg.ReadLong(),
+                        WorldUid = pkg.ReadLong(),
+                        Signature = pkg.ReadString()
+                    });
+                }
+
+                if (allowed)
+                {
+                    if (grants.Count > 0 && Player.m_localPlayer != null)
+                    {
+                        ApplyGrandfatherGrants(Player.m_localPlayer.GetInventory(), grants);
+                    }
+
+                    IsVerified = true;
+                    IsAwaitingVerification = false;
+                    PendingDisconnectMessage = null;
+                    Plugin.Log.LogInfo("Server verified inventory world-origin successfully.");
+                }
+                else
+                {
+                    string displayReason = string.IsNullOrWhiteSpace(reason)
+                        ? "Access denied: inventory contains items from another world."
+                        : reason;
+                    Plugin.Log.LogWarning($"Server denied access:\n{displayReason}");
+                    DenyLocalClient(displayReason);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogError($"Failed to parse VerifyResult: {ex.Message}");
+            }
+        }
+
+        private static void RPC_StampResponse(ZRpc rpc, ZPackage pkg)
+        {
+            try
+            {
+                int requestId = pkg.ReadInt();
+                long worldUid = pkg.ReadLong();
+                string canonicalItemId = pkg.ReadString();
+                long crafterId = pkg.ReadLong();
+                string signature = pkg.ReadString();
+
+                bool stamped = false;
+
+                if (PendingStamps.TryGetValue(requestId, out var pending))
+                {
+                    PendingStamps.Remove(requestId);
+                    if (pending.ItemRef.TryGetTarget(out var targetItem))
+                    {
+                        ItemStampHelper.WriteStamp(targetItem, worldUid, signature);
+                        stamped = true;
+                    }
+                }
+
+                // Fallback: if the item was cloned/stacked during RTT, find an unstamped matching item in local inventory.
+                if (!stamped && Player.m_localPlayer != null)
+                {
+                    var items = Player.m_localPlayer.GetInventory().GetAllItems();
+                    foreach (var candidate in items)
+                    {
+                        if (ItemStampHelper.TryReadStamp(candidate, out _, out _))
+                            continue;
+
+                        if (candidate.m_crafterID == crafterId &&
+                            string.Equals(ItemStampHelper.GetCanonicalItemId(candidate), canonicalItemId, StringComparison.Ordinal))
+                        {
+                            ItemStampHelper.WriteStamp(candidate, worldUid, signature);
+                            stamped = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (stamped)
+                {
+                    Player.m_localPlayer?.GetInventory()?.Changed();
+                    Plugin.Log.LogDebug($"Applied server-signed world stamp to {canonicalItemId} (world {worldUid}).");
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogError($"Failed to parse StampResponse: {ex.Message}");
+            }
+        }
+
+        private static void ApplyGrandfatherGrants(Inventory? inventory, List<GrandfatherGrant> grants)
+        {
+            if (inventory == null || grants == null || grants.Count == 0)
+                return;
+
+            var items = inventory.GetAllItems();
+            int applied = 0;
+
+            foreach (var grant in grants)
+            {
+                ItemDrop.ItemData? target = null;
+                if (grant.InventoryIndex >= 0 && grant.InventoryIndex < items.Count)
+                {
+                    var candidate = items[grant.InventoryIndex];
+                    if (candidate.m_crafterID == grant.CrafterId &&
+                        string.Equals(ItemStampHelper.GetCanonicalItemId(candidate), grant.CanonicalItemId, StringComparison.Ordinal))
+                    {
+                        target = candidate;
+                    }
+                }
+
+                if (target != null)
+                {
+                    ItemStampHelper.WriteStamp(target, grant.WorldUid, grant.Signature);
+                    applied++;
+                }
+            }
+
+            if (applied > 0)
+            {
+                inventory.Changed();
+                Plugin.Log.LogInfo($"Applied {applied} grandfathered world stamp(s) to existing inventory items.");
+            }
+        }
+
+        private static void DenyLocalClient(string reason)
+        {
+            IsVerified = false;
+            IsAwaitingVerification = true;
+            PendingDisconnectMessage = reason;
+
+            ZNet.m_connectionStatus = ZNet.ConnectionStatus.ErrorKicked;
+
+            if (Game.instance != null)
+            {
+                // Logout WITHOUT saving so we never overwrite or taint the player's .fch save on denial.
+                Game.instance.Logout(save: false, changeToStartScene: true);
+            }
+        }
+    }
+}

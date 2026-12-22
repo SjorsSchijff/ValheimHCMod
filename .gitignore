@@ -1,0 +1,17 @@
+# Build artifacts
+bin/
+obj/
+dist/
+*.user
+*.suo
+*.dll
+*.pdb
+
+# Local NuGet cache
+.nuget/
+
+# IDE / OS
+.vs/
+.idea/
+.vscode/
+.DS_Store

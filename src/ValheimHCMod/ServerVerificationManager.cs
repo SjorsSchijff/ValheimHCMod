@@ -1,0 +1,591 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using BepInEx;
+using UnityEngine;
+using ValheimHCMod.Core;
+
+namespace ValheimHCMod
+{
+    public sealed class PeerVerificationState
+    {
+        public ZNetPeer Peer { get; }
+        public string Nonce { get; }
+        public bool HasClientHello { get; set; }
+        public int ClientProtocolVersion { get; set; }
+        public string ClientModVersion { get; set; } = string.Empty;
+        public float PeerInfoReceivedAt { get; set; } = -1f;
+        public bool Verified { get; set; }
+        public bool Denied { get; set; }
+        public float DisconnectAt { get; set; } = -1f;
+        public long VerifiedPlayerId { get; set; }
+        public string VerifiedPlayerName { get; set; } = string.Empty;
+
+        public PeerVerificationState(ZNetPeer peer, string nonce)
+        {
+            Peer = peer;
+            Nonce = nonce;
+        }
+    }
+
+    public static class ServerVerificationManager
+    {
+        private static readonly Dictionary<ZRpc, PeerVerificationState> PeersByRpc = new Dictionary<ZRpc, PeerVerificationState>();
+        private static long _cachedWorldUid;
+        private static ItemStampSigner? _cachedSigner;
+        private static WorldSkillStore? _cachedSkillStore;
+
+        public static void Reset()
+        {
+            PeersByRpc.Clear();
+            _cachedWorldUid = 0;
+            _cachedSigner = null;
+            _cachedSkillStore = null;
+        }
+
+        public static WorldSkillStore? GetOrInitSkillStore(out long worldUid)
+        {
+            worldUid = 0;
+            if (ZNet.instance == null || !ZNet.instance.IsServer())
+                return null;
+
+            worldUid = ZNet.instance.GetWorldUID();
+            if (worldUid == 0)
+                return null;
+
+            if (_cachedSkillStore != null && _cachedWorldUid == worldUid)
+                return _cachedSkillStore;
+
+            string dir = Path.Combine(Paths.ConfigPath, OriginConstants.PluginName);
+            _cachedSkillStore = new WorldSkillStore(dir, worldUid);
+            Plugin.Log.LogInfo($"Loaded skill ledger for world UID {worldUid} ({_cachedSkillStore.LedgerFilePath}).");
+            return _cachedSkillStore;
+        }
+
+        public static void SaveHostSkills(Player player)
+        {
+            if (player == null || ZNet.instance == null || !ZNet.instance.IsServer())
+                return;
+
+            var store = GetOrInitSkillStore(out _);
+            if (store == null)
+                return;
+
+            long playerId = player.GetPlayerID();
+            if (playerId == 0)
+                return;
+
+            store.SaveSnapshot(playerId, player.GetPlayerName() ?? "Host", ItemStampHelper.BuildSkillEntries(player));
+        }
+
+        public static ItemStampSigner? GetOrInitSigner(out long worldUid)
+        {
+            worldUid = 0;
+            if (ZNet.instance == null || !ZNet.instance.IsServer())
+                return null;
+
+            worldUid = ZNet.instance.GetWorldUID();
+            if (worldUid == 0)
+                return null;
+
+            if (_cachedSigner != null && _cachedWorldUid == worldUid)
+                return _cachedSigner;
+
+            string keyDir = Path.Combine(Paths.ConfigPath, OriginConstants.PluginName);
+            var store = new WorldSecretStore(keyDir);
+            byte[] secret = store.GetOrCreateSecret(worldUid);
+            _cachedSigner = new ItemStampSigner(secret);
+            _cachedWorldUid = worldUid;
+
+            Plugin.Log.LogInfo($"Initialized world-origin signer for world UID {worldUid} (key stored in {keyDir}).");
+            return _cachedSigner;
+        }
+
+        public static bool SignItemForHost(ItemDrop.ItemData item)
+        {
+            if (item == null)
+                return false;
+
+            var signer = GetOrInitSigner(out long worldUid);
+            if (signer == null || worldUid == 0)
+                return false;
+
+            string canonicalId = ItemStampHelper.GetCanonicalItemId(item);
+            string sig = signer.ComputeSignature(worldUid, canonicalId, item.m_crafterID);
+            ItemStampHelper.WriteStamp(item, worldUid, sig);
+            return true;
+        }
+
+        public static void OnNewPeer(ZNetPeer peer)
+        {
+            if (peer?.m_rpc == null || ZNet.instance == null || !ZNet.instance.IsServer())
+                return;
+
+            peer.m_rpc.Register<ZPackage>(OriginConstants.RpcClientHello, RPC_ClientHello);
+            peer.m_rpc.Register<ZPackage>(OriginConstants.RpcVerifyInventory, RPC_VerifyInventory);
+            peer.m_rpc.Register<ZPackage>(OriginConstants.RpcRequestStamp, RPC_RequestStamp);
+            peer.m_rpc.Register<ZPackage>(OriginConstants.RpcSyncSkills, RPC_SyncSkills);
+
+            string nonce = GenerateNonce();
+            var state = new PeerVerificationState(peer, nonce);
+            PeersByRpc[peer.m_rpc] = state;
+
+            GetOrInitSigner(out long worldUid);
+
+            var hello = new ZPackage();
+            hello.Write(OriginConstants.ProtocolVersion);
+            hello.Write(worldUid);
+            hello.Write((int)Plugin.ModConfig.Scope.Value);
+            hello.Write(Plugin.ModConfig.GrandfatherExistingItems.Value);
+            hello.Write(nonce);
+
+            peer.m_rpc.Invoke(OriginConstants.RpcServerHello, hello);
+        }
+
+        public static void OnPeerDisconnected(ZNetPeer peer)
+        {
+            if (peer?.m_rpc == null)
+                return;
+
+            PeersByRpc.Remove(peer.m_rpc);
+        }
+
+        public static bool CheckPeerInfoAllowed(ZRpc rpc)
+        {
+            if (ZNet.instance == null || !ZNet.instance.IsServer())
+                return true;
+
+            if (!Plugin.ModConfig.Enabled.Value)
+                return true;
+
+            ZNetPeer? peer = ZNet.instance.GetPeer(rpc);
+            if (peer == null)
+                return true;
+
+            if (!PeersByRpc.TryGetValue(rpc, out var state))
+            {
+                state = new PeerVerificationState(peer, GenerateNonce());
+                PeersByRpc[rpc] = state;
+            }
+
+            if (IsAdminBypass(peer))
+            {
+                state.Verified = true;
+                Plugin.Log.LogInfo($"Admin bypass granted at handshake for {GetPeerLabel(peer)}.");
+                return true;
+            }
+
+            if (Plugin.ModConfig.RequireClientMod.Value)
+            {
+                if (!state.HasClientHello)
+                {
+                    Plugin.Log.LogWarning($"Denying {GetPeerLabel(peer)}: client does not have {OriginConstants.PluginName} installed.");
+                    state.Denied = true;
+                    rpc.Invoke("Error", (int)ZNet.ConnectionStatus.ErrorVersion);
+                    ScheduleDisconnect(state, 1.0f);
+                    return false;
+                }
+
+                if (state.ClientProtocolVersion != OriginConstants.ProtocolVersion)
+                {
+                    Plugin.Log.LogWarning(
+                        $"Denying {GetPeerLabel(peer)}: protocol mismatch (client={state.ClientProtocolVersion}, server={OriginConstants.ProtocolVersion}).");
+                    state.Denied = true;
+                    rpc.Invoke("Error", (int)ZNet.ConnectionStatus.ErrorVersion);
+                    ScheduleDisconnect(state, 1.0f);
+                    return false;
+                }
+            }
+
+            state.PeerInfoReceivedAt = Time.realtimeSinceStartup;
+            return true;
+        }
+
+        public static void Update()
+        {
+            if (ZNet.instance == null || !ZNet.instance.IsServer())
+                return;
+
+            if (PeersByRpc.Count == 0)
+                return;
+
+            float now = Time.realtimeSinceStartup;
+            float timeoutSec = Mathf.Max(5f, Plugin.ModConfig.VerificationTimeoutSeconds.Value);
+            List<PeerVerificationState>? toDisconnect = null;
+
+            foreach (var state in PeersByRpc.Values)
+            {
+                if (state.DisconnectAt > 0f && now >= state.DisconnectAt)
+                {
+                    toDisconnect ??= new List<PeerVerificationState>();
+                    toDisconnect.Add(state);
+                    continue;
+                }
+
+                if (Plugin.ModConfig.Enabled.Value &&
+                    Plugin.ModConfig.RequireClientMod.Value &&
+                    state.PeerInfoReceivedAt > 0f &&
+                    !state.Verified &&
+                    !state.Denied &&
+                    (now - state.PeerInfoReceivedAt) > timeoutSec)
+                {
+                    Plugin.Log.LogWarning(
+                        $"Denying {GetPeerLabel(state.Peer)}: inventory verification timed out after {timeoutSec:F0}s.");
+                    DenyPeer(state, "Access denied: inventory verification timed out.");
+                }
+            }
+
+            if (toDisconnect != null)
+            {
+                foreach (var state in toDisconnect)
+                {
+                    PeersByRpc.Remove(state.Peer.m_rpc);
+                    ZNet.instance.Disconnect(state.Peer);
+                }
+            }
+        }
+
+        private static void RPC_ClientHello(ZRpc rpc, ZPackage pkg)
+        {
+            if (!PeersByRpc.TryGetValue(rpc, out var state))
+                return;
+
+            try
+            {
+                int protocolVersion = pkg.ReadInt();
+                string modVersion = pkg.ReadString();
+                state.HasClientHello = true;
+                state.ClientProtocolVersion = protocolVersion;
+                state.ClientModVersion = modVersion;
+                Plugin.Log.LogDebug(
+                    $"Received client hello from {GetPeerLabel(state.Peer)} (v{modVersion}, proto {protocolVersion}).");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Malformed ClientHello from {GetPeerLabel(state.Peer)}: {ex.Message}");
+            }
+        }
+
+        private static void RPC_VerifyInventory(ZRpc rpc, ZPackage pkg)
+        {
+            if (ZNet.instance == null || !ZNet.instance.IsServer())
+                return;
+
+            if (!PeersByRpc.TryGetValue(rpc, out var state))
+                return;
+
+            if (state.Denied)
+                return;
+
+            if (!Plugin.ModConfig.Enabled.Value)
+            {
+                state.Verified = true;
+                SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: null);
+                return;
+            }
+
+            try
+            {
+                string nonce = pkg.ReadString();
+                long playerId = pkg.ReadLong();
+                string playerName = pkg.ReadString();
+                var items = ItemStampHelper.DeserializeRecords(pkg);
+
+                int worldHistoryCount = pkg.ReadInt();
+                var visitedWorldUids = new List<long>(worldHistoryCount > 0 && worldHistoryCount < 10000 ? worldHistoryCount : 0);
+                for (int i = 0; i < worldHistoryCount; i++)
+                {
+                    visitedWorldUids.Add(pkg.ReadLong());
+                }
+
+                var skills = ItemStampHelper.DeserializeSkills(pkg);
+
+                if (!string.Equals(nonce, state.Nonce, StringComparison.Ordinal))
+                {
+                    Plugin.Log.LogWarning($"Denying {playerName} ({GetPeerLabel(state.Peer)}): verification nonce mismatch.");
+                    DenyPeer(state, "Access denied: invalid verification session nonce.");
+                    return;
+                }
+
+                var signer = GetOrInitSigner(out long worldUid);
+                var skillStore = GetOrInitSkillStore(out _);
+                if (signer == null || skillStore == null || worldUid == 0)
+                {
+                    Plugin.Log.LogError("Cannot verify inventory: server world UID / signer not ready.");
+                    state.Verified = true;
+                    state.VerifiedPlayerId = playerId;
+                    state.VerifiedPlayerName = playerName;
+                    SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: null);
+                    return;
+                }
+
+                var policy = Plugin.ModConfig.BuildPolicy();
+                var itemValidator = new InventoryOriginValidator(worldUid, signer, policy);
+                var itemResult = itemValidator.Validate(items, visitedWorldUids);
+
+                var skillValidator = new SkillProgressionValidator(skillStore, policy);
+                var skillResult = skillValidator.Validate(playerId, skills);
+
+                if (IsAdminBypass(state.Peer))
+                {
+                    if (Plugin.ModConfig.AnnounceForeignWorldVisitors.Value && itemResult.HasForeignWorldHistory)
+                    {
+                        BroadcastForeignWorldShout(playerName, state.Peer.GetRefPos(), itemResult.BuildForeignWorldShout(playerName));
+                    }
+
+                    state.Verified = true;
+                    state.VerifiedPlayerId = playerId;
+                    state.VerifiedPlayerName = playerName;
+                    skillStore.SaveSnapshot(playerId, playerName, skills);
+                    SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: null);
+                    return;
+                }
+
+                bool allowed = itemResult.Allowed && skillResult.Allowed;
+
+                // Always yell out to everyone in the world if this character entered another world
+                // (even when every item in their bag is from the HC server) or trained skills outside the server.
+                if (Plugin.ModConfig.AnnounceForeignWorldVisitors.Value)
+                {
+                    if (!skillResult.Allowed)
+                    {
+                        BroadcastForeignWorldShout(playerName, state.Peer.GetRefPos(), skillResult.BuildSkillTamperShout(playerName));
+                    }
+                    else if (itemResult.HasForeignWorldHistory)
+                    {
+                        BroadcastForeignWorldShout(playerName, state.Peer.GetRefPos(), itemResult.BuildForeignWorldShout(playerName));
+                    }
+                }
+
+                if (!allowed)
+                {
+                    var reasons = new List<string>();
+                    if (!itemResult.Allowed)
+                    {
+                        reasons.Add(itemResult.BuildUserFacingReason());
+                        Plugin.Log.LogWarning(
+                            $"Denying access to {playerName} ({GetPeerLabel(state.Peer)}): {itemResult.Violations.Count} item/world violation(s).");
+                        foreach (var v in itemResult.Violations)
+                        {
+                            Plugin.Log.LogWarning($"  - [{v.Reason}] {v.CanonicalItemId} ({v.DisplayName}): {v.Detail}");
+                        }
+                    }
+
+                    if (!skillResult.Allowed)
+                    {
+                        reasons.Add(skillResult.BuildUserFacingReason());
+                        Plugin.Log.LogWarning(
+                            $"Denying access to {playerName} ({GetPeerLabel(state.Peer)}): {skillResult.Violations.Count} skill tampering violation(s).");
+                        foreach (var sv in skillResult.Violations)
+                        {
+                            Plugin.Log.LogWarning($"  - [SkillTamper] {sv.SkillName}: {sv.CurrentLevel:F1} vs recorded {sv.RecordedLevel:F1}");
+                        }
+                    }
+
+                    DenyPeer(state, string.Join("\n\n", reasons));
+                    return;
+                }
+
+                state.Verified = true;
+                state.VerifiedPlayerId = playerId;
+                state.VerifiedPlayerName = playerName;
+                skillStore.SaveSnapshot(playerId, playerName, skills);
+
+                if (itemResult.GrandfatherGrants.Count > 0)
+                {
+                    Plugin.Log.LogInfo(
+                        $"Verified {playerName} ({GetPeerLabel(state.Peer)}) with {itemResult.GrandfatherGrants.Count} grandfathered item(s) and {skills.Count} skill(s) recorded.");
+                }
+                else
+                {
+                    Plugin.Log.LogInfo(
+                        $"Verified {playerName} ({GetPeerLabel(state.Peer)}): {items.Count} item(s) and {skills.Count} skill(s) passed.");
+                }
+
+                SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: itemResult.GrandfatherGrants);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogError($"Error verifying inventory for {GetPeerLabel(state.Peer)}: {ex}");
+                DenyPeer(state, "Access denied: failed to validate inventory data.");
+            }
+        }
+
+        private static void RPC_RequestStamp(ZRpc rpc, ZPackage pkg)
+        {
+            if (ZNet.instance == null || !ZNet.instance.IsServer())
+                return;
+
+            if (!PeersByRpc.TryGetValue(rpc, out var state))
+                return;
+
+            if (!state.Verified || state.Denied)
+            {
+                Plugin.Log.LogWarning($"Rejected stamp request from unverified/denied peer {GetPeerLabel(state.Peer)}.");
+                return;
+            }
+
+            try
+            {
+                int requestId = pkg.ReadInt();
+                string canonicalItemId = ItemStampSigner.NormalizeItemId(pkg.ReadString());
+                long crafterId = pkg.ReadLong();
+
+                var signer = GetOrInitSigner(out long worldUid);
+                if (signer == null || worldUid == 0)
+                    return;
+
+                string signature = signer.ComputeSignature(worldUid, canonicalItemId, crafterId);
+
+                var resp = new ZPackage();
+                resp.Write(requestId);
+                resp.Write(worldUid);
+                resp.Write(canonicalItemId);
+                resp.Write(crafterId);
+                resp.Write(signature);
+
+                rpc.Invoke(OriginConstants.RpcStampResponse, resp);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Malformed stamp request from {GetPeerLabel(state.Peer)}: {ex.Message}");
+            }
+        }
+
+        private static void RPC_SyncSkills(ZRpc rpc, ZPackage pkg)
+        {
+            if (ZNet.instance == null || !ZNet.instance.IsServer())
+                return;
+
+            if (!PeersByRpc.TryGetValue(rpc, out var state))
+                return;
+
+            if (!state.Verified || state.Denied)
+                return;
+
+            try
+            {
+                long playerId = pkg.ReadLong();
+                string playerName = pkg.ReadString();
+                string trigger = pkg.ReadString();
+                var skills = ItemStampHelper.DeserializeSkills(pkg);
+
+                if (state.VerifiedPlayerId != 0 && playerId != state.VerifiedPlayerId)
+                {
+                    Plugin.Log.LogWarning(
+                        $"Ignored skill sync with mismatched player ID ({playerId} != {state.VerifiedPlayerId}) from {GetPeerLabel(state.Peer)}.");
+                    return;
+                }
+
+                var skillStore = GetOrInitSkillStore(out _);
+                if (skillStore == null)
+                    return;
+
+                skillStore.SaveSnapshot(playerId, string.IsNullOrWhiteSpace(playerName) ? state.VerifiedPlayerName : playerName, skills);
+                Plugin.Log.LogDebug(
+                    $"Recorded {skills.Count} skill(s) for {playerName} ({playerId}) on {trigger}.");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Malformed skill sync from {GetPeerLabel(state.Peer)}: {ex.Message}");
+            }
+        }
+
+        public static void BroadcastForeignWorldShout(string playerName, Vector3 position, string message)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+                return;
+
+            Plugin.Log.LogWarning($"BROADCASTING FOREIGN WORLD ALERT ({playerName}): {message}");
+
+            if (ZRoutedRpc.instance == null)
+                return;
+
+            // 1. Center-screen banner to every player currently in the world.
+            ZRoutedRpc.instance.InvokeRoutedRPC(
+                ZRoutedRpc.Everybody,
+                "ShowMessage",
+                (int)MessageHud.MessageType.Center,
+                message);
+
+            // 2. Global Shout chat message to every player in the world so it persists in chat history.
+            var serverUser = new UserInfo
+            {
+                Name = "HC SERVER"
+            };
+            ZRoutedRpc.instance.InvokeRoutedRPC(
+                ZRoutedRpc.Everybody,
+                "ChatMessage",
+                position,
+                (int)Talker.Type.Shout,
+                serverUser,
+                message);
+        }
+
+        private static void DenyPeer(PeerVerificationState state, string reason)
+        {
+            state.Denied = true;
+            state.Verified = false;
+            SendVerifyResult(state.Peer.m_rpc, allowed: false, reason: reason, grants: null);
+            ScheduleDisconnect(state, 1.5f);
+        }
+
+        private static void ScheduleDisconnect(PeerVerificationState state, float delaySeconds)
+        {
+            state.DisconnectAt = Time.realtimeSinceStartup + delaySeconds;
+        }
+
+        private static void SendVerifyResult(ZRpc rpc, bool allowed, string reason, List<GrandfatherGrant>? grants)
+        {
+            var pkg = new ZPackage();
+            pkg.Write(allowed);
+            pkg.Write(reason ?? string.Empty);
+
+            int count = grants?.Count ?? 0;
+            pkg.Write(count);
+            if (grants != null)
+            {
+                foreach (var g in grants)
+                {
+                    pkg.Write(g.InventoryIndex);
+                    pkg.Write(g.CanonicalItemId ?? string.Empty);
+                    pkg.Write(g.CrafterId);
+                    pkg.Write(g.WorldUid);
+                    pkg.Write(g.Signature ?? string.Empty);
+                }
+            }
+
+            rpc.Invoke(OriginConstants.RpcVerifyResult, pkg);
+        }
+
+        private static bool IsAdminBypass(ZNetPeer peer)
+        {
+            if (!Plugin.ModConfig.BypassForAdmins.Value || ZNet.instance == null)
+                return false;
+
+            string? hostName = peer.m_socket?.GetHostName();
+            if (string.IsNullOrEmpty(hostName))
+                return false;
+
+            return ZNet.instance.IsAdmin(hostName);
+        }
+
+        private static string GetPeerLabel(ZNetPeer peer)
+        {
+            string name = string.IsNullOrEmpty(peer.m_playerName) ? "unknown" : peer.m_playerName;
+            string endpoint = peer.m_socket?.GetEndPointString() ?? "unknown";
+            return $"{name}@{endpoint}";
+        }
+
+        private static string GenerateNonce()
+        {
+            byte[] bytes = new byte[16];
+            using (var rng = RandomNumberGenerator.Create())
+            {
+                rng.GetBytes(bytes);
+            }
+            return BitConverter.ToString(bytes).Replace("-", string.Empty);
+        }
+    }
+}
