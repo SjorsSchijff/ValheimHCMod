@@ -43,5 +43,19 @@ namespace ValheimHCMod.Tests
 
             Assert.NotEqual(worldA, worldB);
         }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("not base64!")]
+        [InlineData("AAAA")]
+        public void GetOrCreateSecret_CorruptKey_ThrowsAndLeavesFileUntouched(string contents)
+        {
+            var store = new WorldSecretStore(_tempDir);
+            store.GetOrCreateSecret(12345L);
+            File.WriteAllText(store.GetKeyFilePath(12345L), contents);
+
+            Assert.Throws<InvalidDataException>(() => store.GetOrCreateSecret(12345L));
+            Assert.Equal(contents, File.ReadAllText(store.GetKeyFilePath(12345L)));
+        }
     }
 }

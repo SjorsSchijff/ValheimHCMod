@@ -12,7 +12,12 @@ namespace ValheimHCMod.Core
         public List<long> ForeignWorldUids { get; } = new List<long>();
         public bool HasForeignWorldHistory => ForeignWorldUids.Count > 0;
 
-        public string BuildForeignWorldShout(string playerName)
+        /// <param name="playerName">Name shown in the alert.</param>
+        /// <param name="admitted">
+        /// Whether the player was let in. Defaults to <see cref="Allowed"/>; pass true when violations
+        /// were waived (admin bypass, or a host without EnforceOnHost).
+        /// </param>
+        public string BuildForeignWorldShout(string playerName, bool? admitted = null)
         {
             if (!HasForeignWorldHistory)
                 return string.Empty;
@@ -22,7 +27,7 @@ namespace ValheimHCMod.Core
                 ? "1 other world"
                 : $"{ForeignWorldUids.Count} other worlds";
 
-            if (Allowed)
+            if (admitted ?? Allowed)
             {
                 return $"[HC ALERT] {safeName} has entered another world on this character ({worldCountLabel} detected)!";
             }
@@ -187,13 +192,12 @@ namespace ValheimHCMod.Core
 
         private bool RequiresWorldStamp(ItemOriginRecord item, string canonicalId)
         {
-            if (_policy.Scope == VerificationScope.CraftedOnly)
-            {
-                return item.IsCrafted;
-            }
+            if (!VerificationPolicy.IsStampable(_policy.Scope, item.CrafterId))
+                return false;
 
-            // VerificationScope.AllItems
-            if (_policy.AllowStartingItems && OriginConstants.DefaultStartingPrefabs.Contains(canonicalId))
+            if (_policy.Scope == VerificationScope.AllItems &&
+                _policy.AllowStartingItems &&
+                OriginConstants.DefaultStartingPrefabs.Contains(canonicalId))
             {
                 return false;
             }

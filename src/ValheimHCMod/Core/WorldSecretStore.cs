@@ -33,12 +33,7 @@ namespace ValheimHCMod.Core
 
             if (File.Exists(filePath))
             {
-                string existing = File.ReadAllText(filePath).Trim();
-                byte[] decoded = Convert.FromBase64String(existing);
-                if (decoded.Length == KeyLengthBytes)
-                {
-                    return decoded;
-                }
+                return ReadExistingKey(filePath);
             }
 
             byte[] key = new byte[KeyLengthBytes];
@@ -47,8 +42,38 @@ namespace ValheimHCMod.Core
                 rng.GetBytes(key);
             }
 
-            File.WriteAllText(filePath, Convert.ToBase64String(key));
+            // Write-then-rename so a crash can never leave a half-written key behind.
+            string tempPath = filePath + ".tmp";
+            File.WriteAllText(tempPath, Convert.ToBase64String(key));
+            File.Move(tempPath, filePath);
             return key;
+        }
+
+        /// <summary>
+        /// An unreadable key is never replaced automatically: a new key would silently invalidate
+        /// every item already stamped in this world.
+        /// </summary>
+        private static byte[] ReadExistingKey(string filePath)
+        {
+            byte[] decoded;
+            try
+            {
+                decoded = Convert.FromBase64String(File.ReadAllText(filePath).Trim());
+            }
+            catch (FormatException ex)
+            {
+                throw new InvalidDataException(BuildCorruptKeyMessage(filePath), ex);
+            }
+
+            if (decoded.Length != KeyLengthBytes)
+                throw new InvalidDataException(BuildCorruptKeyMessage(filePath));
+
+            return decoded;
+        }
+
+        private static string BuildCorruptKeyMessage(string filePath)
+        {
+            return $"World key file is corrupt: {filePath}. Restore it from a backup, or delete it to generate a new key (this invalidates all existing item stamps).";
         }
     }
 }

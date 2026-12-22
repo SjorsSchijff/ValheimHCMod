@@ -2,12 +2,20 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.0.0"
+VERSION="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' "$ROOT_DIR/src/ValheimHCMod/ValheimHCMod.csproj")"
 OUT_DIR="$ROOT_DIR/dist/ValheimHCMod-v${VERSION}"
 ZIP_PATH="$ROOT_DIR/dist/ValheimHCMod-v${VERSION}.zip"
 
+# The version is repeated in files that cannot read it from the project; refuse to ship a mismatch.
+for f in src/ValheimHCMod/Core/OriginConstants.cs installer/Install-ValheimHCMod.ps1 installer/install-valheim-hc-mod.sh; do
+  if ! grep -qF "\"$VERSION\"" "$ROOT_DIR/$f"; then
+    echo "ERROR: $f does not contain version $VERSION (from ValheimHCMod.csproj)." >&2
+    exit 1
+  fi
+done
+
 echo "Building ValheimHCMod (Release)..."
-dotnet build "$ROOT_DIR/src/ValheimHCMod/ValheimHCMod.csproj" -c Release --no-restore
+dotnet build "$ROOT_DIR/src/ValheimHCMod/ValheimHCMod.csproj" -c Release
 
 rm -rf "$OUT_DIR" "$ZIP_PATH"
 mkdir -p "$OUT_DIR"
@@ -18,9 +26,9 @@ cp "$ROOT_DIR/installer/Install-ValheimHCMod.ps1" "$OUT_DIR/"
 cp "$ROOT_DIR/installer/install-valheim-hc-mod.sh" "$OUT_DIR/"
 chmod +x "$OUT_DIR/install-valheim-hc-mod.sh"
 
-cat > "$OUT_DIR/HOW-TO-INSTALL.txt" <<'EOF'
+cat > "$OUT_DIR/HOW-TO-INSTALL.txt" <<EOF
 ========================================================================
-  ValheimHCMod v1.0.0 - Quick Install Guide
+  ValheimHCMod v${VERSION} - Quick Install Guide
 ========================================================================
 
 WHAT THIS MOD DOES:

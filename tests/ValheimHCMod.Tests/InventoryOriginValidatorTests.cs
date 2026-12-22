@@ -306,6 +306,9 @@ namespace ValheimHCMod.Tests
             Assert.Contains("Loki", shout);
             Assert.Contains("2 other worlds", shout);
             Assert.Contains("denied access", shout);
+
+            // Admins and non-enforced hosts are let in despite violations.
+            Assert.DoesNotContain("denied", result.BuildForeignWorldShout("Loki", admitted: true));
         }
 
         [Fact]

@@ -7,7 +7,7 @@ namespace ValheimHCMod.Core
     {
         public const string PluginGuid = "com.valheimhcmod.worldorigin";
         public const string PluginName = "ValheimHCMod";
-        public const string PluginVersion = "1.0.0";
+        public const string PluginVersion = "1.0.1";
 
         public const int ProtocolVersion = 2;
 
@@ -21,6 +21,7 @@ namespace ValheimHCMod.Core
         public const string RpcRequestStamp = "ValheimHCMod_RequestStamp";
         public const string RpcStampResponse = "ValheimHCMod_StampResponse";
         public const string RpcSyncSkills = "ValheimHCMod_SyncSkills";
+        public const string RpcAlert = "ValheimHCMod_Alert";
 
         public static readonly HashSet<string> DefaultStartingPrefabs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {

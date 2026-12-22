@@ -76,7 +76,8 @@ namespace ValheimHCMod.Core
                         if (s == null || s.SkillTypeId == 0)
                             continue;
 
-                        float clamped = s.Level < 0f ? 0f : s.Level;
+                        // Also maps NaN to 0, which would otherwise defeat every later comparison.
+                        float clamped = s.Level > 0f ? s.Level : 0f;
                         rec.Skills[s.SkillTypeId] = clamped;
                     }
                 }
@@ -163,7 +164,8 @@ namespace ValheimHCMod.Core
                     first = false;
                     sb.Append(kvp.Key.ToString(CultureInfo.InvariantCulture));
                     sb.Append('=');
-                    sb.Append(kvp.Value.ToString("0.###", CultureInfo.InvariantCulture));
+                    // G9 round-trips floats exactly, which SkillLevelTolerance = 0 relies on.
+                    sb.Append(kvp.Value.ToString("G9", CultureInfo.InvariantCulture));
                 }
                 sb.AppendLine();
             }
@@ -172,11 +174,15 @@ namespace ValheimHCMod.Core
             string tempPath = targetPath + ".tmp";
             File.WriteAllText(tempPath, sb.ToString(), Encoding.UTF8);
 
+            // Replace atomically: losing the ledger would lock out every player with trained skills.
             if (File.Exists(targetPath))
             {
-                File.Delete(targetPath);
+                File.Replace(tempPath, targetPath, null);
             }
-            File.Move(tempPath, targetPath);
+            else
+            {
+                File.Move(tempPath, targetPath);
+            }
         }
 
         private static string SanitizeField(string? value)

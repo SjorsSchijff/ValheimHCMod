@@ -1,3 +1,5 @@
+using System.Linq;
+using System.Reflection;
 using HarmonyLib;
 
 namespace ValheimHCMod.Patches
@@ -30,12 +32,24 @@ namespace ValheimHCMod.Patches
         }
     }
 
-    [HarmonyPatch(
-        typeof(ItemDrop.ItemData),
-        nameof(ItemDrop.ItemData.GetTooltip),
-        new[] { typeof(ItemDrop.ItemData), typeof(int), typeof(bool), typeof(float), typeof(int) })]
+    [HarmonyPatch]
     public static class ItemTooltipOriginPatch
     {
+        // Looked up by shape because Valheim 1.0 added a parameter. The tooltip is cosmetic, so Prepare
+        // skips this patch instead of failing the whole mod if a game update changes it again.
+        private static bool Prepare() => TargetMethod() != null;
+
+        private static MethodBase? TargetMethod()
+        {
+            return AccessTools.GetDeclaredMethods(typeof(ItemDrop.ItemData)).FirstOrDefault(method =>
+            {
+                ParameterInfo[] parameters = method.GetParameters();
+                return method.Name == nameof(ItemDrop.ItemData.GetTooltip) &&
+                       parameters.Any(p => p.Name == "item" && p.ParameterType == typeof(ItemDrop.ItemData)) &&
+                       parameters.Any(p => p.Name == "crafting" && p.ParameterType == typeof(bool));
+            });
+        }
+
         private static void Postfix(ItemDrop.ItemData item, bool crafting, ref string __result)
         {
             if (!Plugin.ModConfig.ShowOriginTooltip.Value || crafting || item == null || ZNet.instance == null)

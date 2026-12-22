@@ -1,15 +1,10 @@
-using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
 using HarmonyLib;
-using UnityEngine;
-using ValheimHCMod.Core;
 
 namespace ValheimHCMod.Patches
 {
-    internal static class CraftingContext
-    {
-        public static bool IsCrafting;
-    }
-
     [HarmonyPatch(typeof(Game), nameof(Game.SpawnPlayer))]
     public static class GameSpawnPlayerPatch
     {
@@ -22,116 +17,42 @@ namespace ValheimHCMod.Patches
         }
     }
 
-    [HarmonyPatch(typeof(InventoryGui), nameof(InventoryGui.DoCrafting))]
-    public static class InventoryGuiDoCraftingPatch
+    /// <summary>
+    /// Stamps items as they enter the local player's inventory. Every way of gaining an item (crafting,
+    /// pickup, trading, containers) ends in one of the AddItem overloads that take an ItemData.
+    /// The overloads are looked up by shape because Valheim 1.0 added parameters to them.
+    /// </summary>
+    [HarmonyPatch]
+    public static class InventoryAddItemStampPatch
     {
-        private static void Prefix()
+        private static IEnumerable<MethodBase> TargetMethods()
         {
-            CraftingContext.IsCrafting = true;
+            return AccessTools.GetDeclaredMethods(typeof(Inventory)).Where(method =>
+            {
+                ParameterInfo[] parameters = method.GetParameters();
+                return method.Name == nameof(Inventory.AddItem) &&
+                       parameters.Length > 0 &&
+                       parameters[0].ParameterType == typeof(ItemDrop.ItemData);
+            });
         }
 
-        private static Exception? Finalizer(Exception? __exception)
+        private static void Postfix(Inventory __instance, ItemDrop.ItemData item, bool __result)
         {
-            CraftingContext.IsCrafting = false;
-            return __exception;
+            if (__result && item != null && InventoryGuardPatches.IsLocalPlayerInventory(__instance))
+            {
+                ClientVerificationManager.StampInventoryItems(__instance, ItemStampHelper.GetCanonicalItemId(item));
+            }
         }
     }
 
     [HarmonyPatch(typeof(Inventory))]
-    public static class InventoryStampingAndGuardPatches
+    public static class InventoryGuardPatches
     {
-        private static bool IsLocalPlayerInventory(Inventory? inventory)
+        internal static bool IsLocalPlayerInventory(Inventory? inventory)
         {
             return inventory != null &&
                    Player.m_localPlayer != null &&
                    ReferenceEquals(inventory, Player.m_localPlayer.GetInventory());
-        }
-
-        private static bool ShouldStampAllItems()
-        {
-            return ClientVerificationManager.CanStampItems &&
-                   ClientVerificationManager.ActiveScope == VerificationScope.AllItems;
-        }
-
-        [HarmonyPatch(
-            nameof(Inventory.AddItem),
-            new[] { typeof(string), typeof(int), typeof(int), typeof(int), typeof(long), typeof(string), typeof(bool) })]
-        [HarmonyPostfix]
-        private static void AddItem_Crafted7_Postfix(Inventory __instance, ItemDrop.ItemData? __result)
-        {
-            if (__result == null || !IsLocalPlayerInventory(__instance))
-                return;
-
-            if (CraftingContext.IsCrafting || ShouldStampAllItems())
-            {
-                ClientVerificationManager.RequestStampForItem(__result);
-            }
-        }
-
-        [HarmonyPatch(
-            nameof(Inventory.AddItem),
-            new[] { typeof(string), typeof(int), typeof(int), typeof(int), typeof(long), typeof(string), typeof(Vector2i), typeof(bool) })]
-        [HarmonyPostfix]
-        private static void AddItem_Crafted8_Postfix(Inventory __instance, ItemDrop.ItemData? __result)
-        {
-            if (__result == null || !IsLocalPlayerInventory(__instance))
-                return;
-
-            if (CraftingContext.IsCrafting || ShouldStampAllItems())
-            {
-                ClientVerificationManager.RequestStampForItem(__result);
-            }
-        }
-
-        [HarmonyPatch(nameof(Inventory.AddItem), new[] { typeof(ItemDrop.ItemData) })]
-        [HarmonyPostfix]
-        private static void AddItem_ItemData_Postfix(Inventory __instance, ItemDrop.ItemData item, bool __result)
-        {
-            if (!__result || item == null || !IsLocalPlayerInventory(__instance))
-                return;
-
-            if (ShouldStampAllItems())
-            {
-                ClientVerificationManager.RequestStampForItem(item);
-            }
-        }
-
-        [HarmonyPatch(nameof(Inventory.AddItem), new[] { typeof(ItemDrop.ItemData), typeof(int), typeof(int), typeof(int) })]
-        [HarmonyPostfix]
-        private static void AddItem_ItemDataPos_Postfix(Inventory __instance, ItemDrop.ItemData item, int x, int y, bool __result)
-        {
-            if (!__result || !IsLocalPlayerInventory(__instance))
-                return;
-
-            if (ShouldStampAllItems())
-            {
-                ItemDrop.ItemData? placed = __instance.GetItemAt(x, y) ?? item;
-                ClientVerificationManager.RequestStampForItem(placed);
-            }
-        }
-
-        [HarmonyPatch(nameof(Inventory.AddItem), new[] { typeof(GameObject), typeof(int) })]
-        [HarmonyPostfix]
-        private static void AddItem_Prefab_Postfix(Inventory __instance, GameObject prefab, bool __result)
-        {
-            if (!__result || prefab == null || !IsLocalPlayerInventory(__instance))
-                return;
-
-            if (!ShouldStampAllItems())
-                return;
-
-            // Find the newly added unstamped item matching this prefab in the local player's inventory.
-            string targetId = ItemStampSigner.NormalizeItemId(prefab.name);
-            foreach (var candidate in __instance.GetAllItems())
-            {
-                if (ItemStampHelper.TryReadStamp(candidate, out _, out _))
-                    continue;
-
-                if (string.Equals(ItemStampHelper.GetCanonicalItemId(candidate), targetId, StringComparison.Ordinal))
-                {
-                    ClientVerificationManager.RequestStampForItem(candidate);
-                }
-            }
         }
 
         // Prevent moving items out of the local player's inventory while join verification is still pending.
@@ -223,12 +144,17 @@ namespace ValheimHCMod.Patches
     {
         [HarmonyPatch(nameof(Game.SavePlayerProfile))]
         [HarmonyPrefix]
-        private static void SavePlayerProfile_Prefix()
+        private static bool SavePlayerProfile_Prefix()
         {
+            // Never write the .fch before the server has accepted the character, or after it was denied.
+            if (ClientVerificationManager.IsAwaitingVerification)
+                return false;
+
             if (Player.m_localPlayer != null)
             {
                 ClientVerificationManager.SyncCurrentSkillsToServer(Player.m_localPlayer, "save");
             }
+            return true;
         }
 
         [HarmonyPatch(nameof(Game.Logout))]

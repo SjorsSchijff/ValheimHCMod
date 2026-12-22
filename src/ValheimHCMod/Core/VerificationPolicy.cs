@@ -22,5 +22,14 @@ namespace ValheimHCMod.Core
         public bool CheckSkillTampering { get; set; } = true;
         public float SkillLevelTolerance { get; set; } = 1.0f;
         public float MaxFirstJoinSkillLevel { get; set; } = 1.0f;
+
+        /// <summary>
+        /// Whether an item is subject to world stamping. Shared by the client (what to stamp) and the
+        /// server (what to check) so an item can never be required to have a stamp it was never given.
+        /// </summary>
+        public static bool IsStampable(VerificationScope scope, long crafterId)
+        {
+            return scope == VerificationScope.AllItems || crafterId != 0;
+        }
     }
 }

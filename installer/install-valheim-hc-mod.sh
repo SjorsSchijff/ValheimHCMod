@@ -15,7 +15,7 @@
 set -euo pipefail
 
 MOD_NAME="ValheimHCMod"
-MOD_VERSION="1.0.0"
+MOD_VERSION="1.0.1"
 DLL_NAME="ValheimHCMod.dll"
 CONFIG_NAME="com.valheimhcmod.worldorigin.cfg"
 
@@ -27,7 +27,11 @@ AUTO_YES=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target)
-      TARGET_PATH="${2:-}"
+      if [[ -z "${2:-}" ]]; then
+        echo "--target requires a folder path" >&2
+        exit 1
+      fi
+      TARGET_PATH="$2"
       shift 2
       ;;
     --uninstall)
@@ -131,7 +135,7 @@ detect_targets() {
   local r2_dir="$HOME/.config/r2modmanPlus-local/Valheim/profiles"
   if [[ -d "$r2_dir" ]]; then
     for prof in "$r2_dir"/*; do
-      [[ -d "$prof" ]] && add_candidate "r2modman Profile ($(basename "$prof"))" "$prof"
+      add_candidate "r2modman Profile ($(basename "$prof"))" "$prof"
     done
   fi
 }
@@ -351,7 +355,11 @@ echo "========================================================================"
 echo "  INSTALLATION COMPLETE & VERIFIED!"
 echo "========================================================================"
 echo "  Installed : $DEST_DLL"
-echo "  SHA-256   : $INSTALLED_HASH (MATCH)"
+if [[ "$SOURCE_HASH" == "unavailable" ]]; then
+  echo "  SHA-256   : not checked (no shasum or sha256sum on this system)"
+else
+  echo "  SHA-256   : $INSTALLED_HASH (MATCH)"
+fi
 echo ""
 echo "  Next steps:"
 echo "   1. Launch Valheim (through Steam or your mod manager)."

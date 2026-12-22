@@ -7,8 +7,10 @@ dist/
 *.dll
 *.pdb
 
-# Local NuGet cache
+# Local NuGet cache and dotnet CLI state
 .nuget/
+.local/
+/Library/
 
 # IDE / OS
 .vs/

@@ -21,6 +21,7 @@ namespace ValheimHCMod
         }
 
         private static readonly Dictionary<int, PendingStampRequest> PendingStamps = new Dictionary<int, PendingStampRequest>();
+        private static readonly List<ItemDrop.ItemData> SubmittedItems = new List<ItemDrop.ItemData>();
         private static int _nextStampRequestId = 1;
 
         public static bool ServerHasMod { get; private set; }
@@ -44,10 +45,9 @@ namespace ValheimHCMod
                 if (ZNet.instance == null)
                     return false;
 
-                if (ZNet.instance.IsServer())
-                    return true;
-
-                return ServerHasMod && IsVerified;
+                // The host needs IsVerified too: its inventory is loaded through the same patched methods,
+                // and stamping it then would sign foreign items before they are checked.
+                return IsVerified && (ServerHasMod || ZNet.instance.IsServer());
             }
         }
 
@@ -62,6 +62,7 @@ namespace ValheimHCMod
             ClientHelloSent = false;
             ServerNonce = string.Empty;
             PendingStamps.Clear();
+            SubmittedItems.Clear();
         }
 
         public static void OnNewClientConnection(ZNetPeer serverPeer)
@@ -74,6 +75,7 @@ namespace ValheimHCMod
             serverPeer.m_rpc.Register<ZPackage>(OriginConstants.RpcServerHello, RPC_ServerHello);
             serverPeer.m_rpc.Register<ZPackage>(OriginConstants.RpcVerifyResult, RPC_VerifyResult);
             serverPeer.m_rpc.Register<ZPackage>(OriginConstants.RpcStampResponse, RPC_StampResponse);
+            serverPeer.m_rpc.Register<ZPackage>(OriginConstants.RpcAlert, RPC_Alert);
 
             EnsureClientHelloSent(serverPeer.m_rpc);
         }
@@ -112,9 +114,25 @@ namespace ValheimHCMod
             if (IsVerified || VerificationSubmitted)
                 return;
 
-            VerificationSubmitted = true;
-            IsAwaitingVerification = true;
             SubmitInventoryToServer(player);
+        }
+
+        /// <summary>
+        /// Requests stamps for unstamped items of the given type in the local player's inventory. Works on
+        /// the inventory rather than the added item, because adding can merge, split or clone stacks.
+        /// </summary>
+        public static void StampInventoryItems(Inventory inventory, string canonicalItemId)
+        {
+            if (!CanStampItems)
+                return;
+
+            foreach (var item in inventory.GetAllItems())
+            {
+                if (string.Equals(ItemStampHelper.GetCanonicalItemId(item), canonicalItemId, StringComparison.Ordinal))
+                {
+                    RequestStampForItem(item);
+                }
+            }
         }
 
         public static void RequestStampForItem(ItemDrop.ItemData? item)
@@ -122,7 +140,7 @@ namespace ValheimHCMod
             if (item == null || ZNet.instance == null)
                 return;
 
-            if (!CanStampItems)
+            if (!CanStampItems || !VerificationPolicy.IsStampable(ActiveScope, item.m_crafterID) || HasPendingStamp(item))
                 return;
 
             // Never overwrite an existing stamp from a different world.
@@ -142,10 +160,7 @@ namespace ValheimHCMod
             if (ZNet.instance.IsServer())
             {
                 ActiveWorldUid = ZNet.instance.GetWorldUID();
-                if (ServerVerificationManager.SignItemForHost(item))
-                {
-                    Player.m_localPlayer?.GetInventory()?.Changed();
-                }
+                ServerVerificationManager.SignItemForHost(item);
                 return;
             }
 
@@ -162,6 +177,16 @@ namespace ValheimHCMod
             pkg.Write(canonicalId);
             pkg.Write(item.m_crafterID);
             serverRpc.Invoke(OriginConstants.RpcRequestStamp, pkg);
+        }
+
+        private static bool HasPendingStamp(ItemDrop.ItemData item)
+        {
+            foreach (var pending in PendingStamps.Values)
+            {
+                if (pending.ItemRef.TryGetTarget(out var target) && ReferenceEquals(target, item))
+                    return true;
+            }
+            return false;
         }
 
         private static void HandleHostSpawn(Player player)
@@ -199,22 +224,18 @@ namespace ValheimHCMod
             {
                 if (!skillResult.Allowed && Plugin.ModConfig.EnforceOnHost.Value)
                 {
-                    ServerVerificationManager.BroadcastForeignWorldShout(
-                        hostName,
-                        player.transform.position,
-                        skillResult.BuildSkillTamperShout(hostName));
+                    ServerVerificationManager.BroadcastAlert(skillResult.BuildSkillTamperShout(hostName));
                 }
                 else if (itemResult.HasForeignWorldHistory)
                 {
-                    ServerVerificationManager.BroadcastForeignWorldShout(
-                        hostName,
-                        player.transform.position,
-                        itemResult.BuildForeignWorldShout(hostName));
+                    bool admitted = itemResult.Allowed || !Plugin.ModConfig.EnforceOnHost.Value;
+                    ServerVerificationManager.BroadcastAlert(itemResult.BuildForeignWorldShout(hostName, admitted));
                 }
             }
 
             if (!Plugin.ModConfig.EnforceOnHost.Value)
             {
+                ApplyGrandfatherGrants(player.GetInventory(), itemResult.GrandfatherGrants);
                 skillStore.SaveSnapshot(playerId, hostName, skills);
                 IsVerified = true;
                 IsAwaitingVerification = false;
@@ -290,6 +311,9 @@ namespace ValheimHCMod
             if (serverRpc == null)
                 return;
 
+            VerificationSubmitted = true;
+            IsAwaitingVerification = true;
+
             long playerId = ResolvePlayerId(player);
             var records = BuildInventoryRecords(player);
             var visitedWorlds = ReadVisitedWorldUids();
@@ -312,6 +336,29 @@ namespace ValheimHCMod
             Plugin.Log.LogInfo(
                 $"Submitting {records.Count} inventory item(s) and {skills.Count} skill(s) to server for HC verification.");
             serverRpc.Invoke(OriginConstants.RpcVerifyInventory, pkg);
+
+            SubmittedItems.Clear();
+            SubmittedItems.AddRange(player.GetInventory().GetAllItems());
+        }
+
+        /// <summary>
+        /// Stamps items crafted or picked up while the server was still checking the inventory. Items that
+        /// were part of the report are left alone: the server has already ruled on those.
+        /// </summary>
+        private static void StampItemsAcquiredDuringVerification()
+        {
+            Inventory? inventory = Player.m_localPlayer?.GetInventory();
+            if (inventory != null)
+            {
+                foreach (var item in inventory.GetAllItems())
+                {
+                    if (!SubmittedItems.Exists(submitted => ReferenceEquals(submitted, item)))
+                    {
+                        RequestStampForItem(item);
+                    }
+                }
+            }
+            SubmittedItems.Clear();
         }
 
         private static List<ItemOriginRecord> BuildInventoryRecords(Player player)
@@ -398,6 +445,7 @@ namespace ValheimHCMod
                     IsVerified = true;
                     IsAwaitingVerification = false;
                     PendingDisconnectMessage = null;
+                    StampItemsAcquiredDuringVerification();
                     Plugin.Log.LogInfo("Server verified inventory world-origin successfully.");
                 }
                 else
@@ -433,7 +481,8 @@ namespace ValheimHCMod
                     if (pending.ItemRef.TryGetTarget(out var targetItem))
                     {
                         ItemStampHelper.WriteStamp(targetItem, worldUid, signature);
-                        stamped = true;
+                        // The object can outlive its place in the inventory if the stack was split or cloned.
+                        stamped = Player.m_localPlayer?.GetInventory()?.ContainsItem(targetItem) == true;
                     }
                 }
 
@@ -458,7 +507,6 @@ namespace ValheimHCMod
 
                 if (stamped)
                 {
-                    Player.m_localPlayer?.GetInventory()?.Changed();
                     Plugin.Log.LogDebug($"Applied server-signed world stamp to {canonicalItemId} (world {worldUid}).");
                 }
             }
@@ -466,6 +514,28 @@ namespace ValheimHCMod
             {
                 Plugin.Log.LogError($"Failed to parse StampResponse: {ex.Message}");
             }
+        }
+
+        private static void RPC_Alert(ZRpc rpc, ZPackage pkg)
+        {
+            try
+            {
+                ShowAlertInChat(pkg.ReadString());
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Failed to parse alert: {ex.Message}");
+            }
+        }
+
+        public static void ShowAlertInChat(string message)
+        {
+            Chat? chat = Chat.instance;
+            if (chat == null)
+                return;
+
+            chat.AddString($"<color=yellow>{message}</color>");
+            chat.m_hideTimer = 0f;
         }
 
         private static void ApplyGrandfatherGrants(Inventory? inventory, List<GrandfatherGrant> grants)
@@ -489,6 +559,12 @@ namespace ValheimHCMod
                     }
                 }
 
+                // Items can shift position in the list while the server is deciding (e.g. eating the last of a stack).
+                target ??= items.Find(candidate =>
+                    candidate.m_crafterID == grant.CrafterId &&
+                    !ItemStampHelper.TryReadStamp(candidate, out _, out _) &&
+                    string.Equals(ItemStampHelper.GetCanonicalItemId(candidate), grant.CanonicalItemId, StringComparison.Ordinal));
+
                 if (target != null)
                 {
                     ItemStampHelper.WriteStamp(target, grant.WorldUid, grant.Signature);
@@ -498,7 +574,6 @@ namespace ValheimHCMod
 
             if (applied > 0)
             {
-                inventory.Changed();
                 Plugin.Log.LogInfo($"Applied {applied} grandfathered world stamp(s) to existing inventory items.");
             }
         }
@@ -513,7 +588,8 @@ namespace ValheimHCMod
 
             if (Game.instance != null)
             {
-                // Logout WITHOUT saving so we never overwrite or taint the player's .fch save on denial.
+                // save: false alone is not enough: since Valheim 1.0, Game.Logout ignores it. The save is actually
+                // blocked by the SavePlayerProfile patch while IsAwaitingVerification is true.
                 Game.instance.Logout(save: false, changeToStartScene: true);
             }
         }

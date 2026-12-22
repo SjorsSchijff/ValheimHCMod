@@ -1,3 +1,4 @@
+using System;
 using System.Reflection;
 using BepInEx;
 using BepInEx.Logging;
@@ -20,7 +21,17 @@ namespace ValheimHCMod
             ModConfig = new ModConfig(Config);
 
             _harmony = new Harmony(OriginConstants.PluginGuid);
-            _harmony.PatchAll(Assembly.GetExecutingAssembly());
+            try
+            {
+                _harmony.PatchAll(Assembly.GetExecutingAssembly());
+            }
+            catch (Exception ex)
+            {
+                // Half-applied patches would look installed without protecting anything.
+                _harmony.UnpatchSelf();
+                Log.LogError($"{OriginConstants.PluginName} v{OriginConstants.PluginVersion} is NOT ACTIVE: it is incompatible with this version of Valheim. {ex}");
+                return;
+            }
 
             Log.LogInfo($"{OriginConstants.PluginName} v{OriginConstants.PluginVersion} loaded (Scope={ModConfig.Scope.Value}, Enabled={ModConfig.Enabled.Value}).");
         }

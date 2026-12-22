@@ -41,6 +41,31 @@ namespace ValheimHCMod.Tests
         }
 
         [Fact]
+        public void ZeroTolerance_UnchangedFractionalSkill_IsAllowedAfterServerRestart()
+        {
+            var skills = new[] { new SkillEntry { SkillTypeId = 1, SkillName = "Swords", Level = 19f * 0.95f * 0.95f } };
+            new WorldSkillStore(_tempDir, WorldUid).SaveSnapshot(PlayerId, "Bjorn", skills);
+
+            var validator = new SkillProgressionValidator(
+                new WorldSkillStore(_tempDir, WorldUid),
+                new VerificationPolicy { SkillLevelTolerance = 0f });
+
+            Assert.True(validator.Validate(PlayerId, skills).Allowed);
+        }
+
+        [Fact]
+        public void NaNSkillLevel_IsDenied()
+        {
+            var store = new WorldSkillStore(_tempDir, WorldUid);
+            var validator = new SkillProgressionValidator(store, new VerificationPolicy());
+            var skills = new[] { new SkillEntry { SkillTypeId = 1, SkillName = "Swords", Level = float.NaN } };
+
+            Assert.False(validator.Validate(PlayerId, skills).Allowed);
+            store.SaveSnapshot(PlayerId, "Bjorn", skills);
+            Assert.False(validator.Validate(PlayerId, skills).Allowed);
+        }
+
+        [Fact]
         public void ReturningPlayer_SameOrLowerSkillsAfterDeath_IsAllowed()
         {
             var store = new WorldSkillStore(_tempDir, WorldUid);

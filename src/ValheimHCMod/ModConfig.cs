@@ -32,7 +32,7 @@ namespace ValheimHCMod
                 "General",
                 "VerificationScope",
                 VerificationScope.CraftedOnly,
-                "CraftedOnly: verifies crafted items (crafterID != 0) plus any item stamped by another world. AllItems: verifies every item in inventory.");
+                "CraftedOnly: stamps and verifies items with a crafter (crafted gear, cooked food) plus any item stamped by another world. AllItems: stamps and verifies every item in inventory.");
 
             RequireClientMod = config.Bind(
                 "General",
@@ -44,7 +44,7 @@ namespace ValheimHCMod
                 "General",
                 "VerificationTimeoutSeconds",
                 15f,
-                "Maximum seconds after peer handshake to receive an inventory verification report before disconnecting the client.");
+                "Maximum seconds after the character spawns to receive an inventory verification report before disconnecting the client. Loading time does not count.");
 
             AllowStartingItems = config.Bind(
                 "General",
@@ -56,7 +56,7 @@ namespace ValheimHCMod
                 "General",
                 "AnnounceForeignWorldVisitors",
                 true,
-                "Broadcast a server-wide shout and banner to everyone in the world whenever a joining character has visited another world, even if all items in their bag are from this server.");
+                "Broadcast a server-wide chat alert and banner to everyone in the world whenever a joining character has visited another world, even if all items in their bag are from this server.");
 
             RejectForeignWorldHistory = config.Bind(
                 "General",
@@ -98,7 +98,7 @@ namespace ValheimHCMod
                 "General",
                 "EnforceOnHost",
                 false,
-                "Apply join-time denial checks to a listen-server / single-player host as well (host items are always stamped regardless).");
+                "Apply join-time denial checks to a listen-server / single-player host as well (items the host obtains in this world are always stamped regardless).");
 
             ShowOriginTooltip = config.Bind(
                 "UI",

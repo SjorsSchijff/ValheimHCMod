@@ -19,7 +19,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $ModName = "ValheimHCMod"
-$ModVersion = "1.0.0"
+$ModVersion = "1.0.1"
 $DllFileName = "ValheimHCMod.dll"
 $ConfigFileName = "com.valheimhcmod.worldorigin.cfg"
 
@@ -192,7 +192,8 @@ $selectedPath = $TargetPath
 $hasBepInEx = $false
 
 if ([string]::IsNullOrWhiteSpace($selectedPath)) {
-    $detected = Detect-Targets
+    # @() is required: Windows PowerShell 5.1 has no .Count on a single unwrapped result.
+    $detected = @(Detect-Targets)
     if ($detected.Count -gt 0) {
         Write-Host "  Detected Valheim installations / profiles:"
         Write-Host ""

@@ -37,7 +37,7 @@ namespace ValheimHCMod.Core
                         ? saved
                         : 0f;
 
-                    if (skill.Level > lastRecorded + tolerance)
+                    if (!(skill.Level <= lastRecorded + tolerance)) // negated so NaN is a violation
                     {
                         result.Violations.Add(new SkillViolation
                         {
@@ -57,7 +57,7 @@ namespace ValheimHCMod.Core
                     if (skill == null || skill.SkillTypeId == 0)
                         continue;
 
-                    if (skill.Level > _policy.MaxFirstJoinSkillLevel)
+                    if (!(skill.Level <= _policy.MaxFirstJoinSkillLevel))
                     {
                         result.Violations.Add(new SkillViolation
                         {

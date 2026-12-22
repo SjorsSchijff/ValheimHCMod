@@ -12,8 +12,6 @@ namespace ValheimHCMod.Core
         public bool HasWorldStamp { get; set; }
         public long StampedWorldUid { get; set; }
         public string Signature { get; set; } = string.Empty;
-
-        public bool IsCrafted => CrafterId != 0;
     }
 
     public enum ViolationReason

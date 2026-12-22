@@ -16,6 +16,8 @@ namespace ValheimHCMod
         public int ClientProtocolVersion { get; set; }
         public string ClientModVersion { get; set; } = string.Empty;
         public float PeerInfoReceivedAt { get; set; } = -1f;
+        public float SpawnedAt { get; set; } = -1f;
+        public bool InventoryReceived { get; set; }
         public bool Verified { get; set; }
         public bool Denied { get; set; }
         public float DisconnectAt { get; set; } = -1f;
@@ -32,15 +34,17 @@ namespace ValheimHCMod
     public static class ServerVerificationManager
     {
         private static readonly Dictionary<ZRpc, PeerVerificationState> PeersByRpc = new Dictionary<ZRpc, PeerVerificationState>();
-        private static long _cachedWorldUid;
+        private static long _signerWorldUid;
         private static ItemStampSigner? _cachedSigner;
+        private static long _skillStoreWorldUid;
         private static WorldSkillStore? _cachedSkillStore;
 
         public static void Reset()
         {
             PeersByRpc.Clear();
-            _cachedWorldUid = 0;
+            _signerWorldUid = 0;
             _cachedSigner = null;
+            _skillStoreWorldUid = 0;
             _cachedSkillStore = null;
         }
 
@@ -54,11 +58,21 @@ namespace ValheimHCMod
             if (worldUid == 0)
                 return null;
 
-            if (_cachedSkillStore != null && _cachedWorldUid == worldUid)
+            if (_cachedSkillStore != null && _skillStoreWorldUid == worldUid)
                 return _cachedSkillStore;
 
             string dir = Path.Combine(Paths.ConfigPath, OriginConstants.PluginName);
-            _cachedSkillStore = new WorldSkillStore(dir, worldUid);
+            try
+            {
+                _cachedSkillStore = new WorldSkillStore(dir, worldUid);
+                _skillStoreWorldUid = worldUid;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogError($"Cannot load the skill ledger for world UID {worldUid}: {ex.Message}");
+                return null;
+            }
+
             Plugin.Log.LogInfo($"Loaded skill ledger for world UID {worldUid} ({_cachedSkillStore.LedgerFilePath}).");
             return _cachedSkillStore;
         }
@@ -89,14 +103,21 @@ namespace ValheimHCMod
             if (worldUid == 0)
                 return null;
 
-            if (_cachedSigner != null && _cachedWorldUid == worldUid)
+            if (_cachedSigner != null && _signerWorldUid == worldUid)
                 return _cachedSigner;
 
             string keyDir = Path.Combine(Paths.ConfigPath, OriginConstants.PluginName);
-            var store = new WorldSecretStore(keyDir);
-            byte[] secret = store.GetOrCreateSecret(worldUid);
-            _cachedSigner = new ItemStampSigner(secret);
-            _cachedWorldUid = worldUid;
+            try
+            {
+                byte[] secret = new WorldSecretStore(keyDir).GetOrCreateSecret(worldUid);
+                _cachedSigner = new ItemStampSigner(secret);
+                _signerWorldUid = worldUid;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogError($"Cannot load the signing key for world UID {worldUid}: {ex.Message}");
+                return null;
+            }
 
             Plugin.Log.LogInfo($"Initialized world-origin signer for world UID {worldUid} (key stored in {keyDir}).");
             return _cachedSigner;
@@ -169,6 +190,10 @@ namespace ValheimHCMod
                 PeersByRpc[rpc] = state;
             }
 
+            // Already being disconnected; a repeated handshake must not get through or postpone it.
+            if (state.Denied)
+                return false;
+
             if (IsAdminBypass(peer))
             {
                 state.Verified = true;
@@ -223,15 +248,18 @@ namespace ValheimHCMod
                     continue;
                 }
 
+                if (state.SpawnedAt < 0f && !state.Peer.m_characterID.IsNone())
+                {
+                    state.SpawnedAt = now;
+                }
+
                 if (Plugin.ModConfig.Enabled.Value &&
                     Plugin.ModConfig.RequireClientMod.Value &&
-                    state.PeerInfoReceivedAt > 0f &&
                     !state.Verified &&
                     !state.Denied &&
-                    (now - state.PeerInfoReceivedAt) > timeoutSec)
+                    VerificationDeadline.IsExpired(now, state.PeerInfoReceivedAt, state.SpawnedAt, timeoutSec))
                 {
-                    Plugin.Log.LogWarning(
-                        $"Denying {GetPeerLabel(state.Peer)}: inventory verification timed out after {timeoutSec:F0}s.");
+                    Plugin.Log.LogWarning($"Denying {GetPeerLabel(state.Peer)}: inventory verification timed out.");
                     DenyPeer(state, "Access denied: inventory verification timed out.");
                 }
             }
@@ -275,21 +303,25 @@ namespace ValheimHCMod
             if (!PeersByRpc.TryGetValue(rpc, out var state))
                 return;
 
-            if (state.Denied)
+            // One report per connection: the nonce is single-use.
+            if (state.Denied || state.InventoryReceived)
                 return;
 
-            if (!Plugin.ModConfig.Enabled.Value)
-            {
-                state.Verified = true;
-                SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: null);
-                return;
-            }
+            state.InventoryReceived = true;
 
             try
             {
                 string nonce = pkg.ReadString();
                 long playerId = pkg.ReadLong();
                 string playerName = pkg.ReadString();
+
+                if (!Plugin.ModConfig.Enabled.Value)
+                {
+                    MarkVerified(state, playerId, playerName);
+                    SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: null);
+                    return;
+                }
+
                 var items = ItemStampHelper.DeserializeRecords(pkg);
 
                 int worldHistoryCount = pkg.ReadInt();
@@ -312,11 +344,8 @@ namespace ValheimHCMod
                 var skillStore = GetOrInitSkillStore(out _);
                 if (signer == null || skillStore == null || worldUid == 0)
                 {
-                    Plugin.Log.LogError("Cannot verify inventory: server world UID / signer not ready.");
-                    state.Verified = true;
-                    state.VerifiedPlayerId = playerId;
-                    state.VerifiedPlayerName = playerName;
-                    SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: null);
+                    Plugin.Log.LogError($"Denying {playerName} ({GetPeerLabel(state.Peer)}): signing key or skill ledger unavailable (see earlier errors).");
+                    DenyPeer(state, "Access denied: the server cannot verify inventories right now. Please contact the server admin.");
                     return;
                 }
 
@@ -331,12 +360,10 @@ namespace ValheimHCMod
                 {
                     if (Plugin.ModConfig.AnnounceForeignWorldVisitors.Value && itemResult.HasForeignWorldHistory)
                     {
-                        BroadcastForeignWorldShout(playerName, state.Peer.GetRefPos(), itemResult.BuildForeignWorldShout(playerName));
+                        BroadcastAlert(itemResult.BuildForeignWorldShout(playerName, admitted: true));
                     }
 
-                    state.Verified = true;
-                    state.VerifiedPlayerId = playerId;
-                    state.VerifiedPlayerName = playerName;
+                    MarkVerified(state, playerId, playerName);
                     skillStore.SaveSnapshot(playerId, playerName, skills);
                     SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: null);
                     return;
@@ -350,11 +377,11 @@ namespace ValheimHCMod
                 {
                     if (!skillResult.Allowed)
                     {
-                        BroadcastForeignWorldShout(playerName, state.Peer.GetRefPos(), skillResult.BuildSkillTamperShout(playerName));
+                        BroadcastAlert(skillResult.BuildSkillTamperShout(playerName));
                     }
                     else if (itemResult.HasForeignWorldHistory)
                     {
-                        BroadcastForeignWorldShout(playerName, state.Peer.GetRefPos(), itemResult.BuildForeignWorldShout(playerName));
+                        BroadcastAlert(itemResult.BuildForeignWorldShout(playerName));
                     }
                 }
 
@@ -387,9 +414,7 @@ namespace ValheimHCMod
                     return;
                 }
 
-                state.Verified = true;
-                state.VerifiedPlayerId = playerId;
-                state.VerifiedPlayerName = playerName;
+                MarkVerified(state, playerId, playerName);
                 skillStore.SaveSnapshot(playerId, playerName, skills);
 
                 if (itemResult.GrandfatherGrants.Count > 0)
@@ -471,7 +496,8 @@ namespace ValheimHCMod
                 string trigger = pkg.ReadString();
                 var skills = ItemStampHelper.DeserializeSkills(pkg);
 
-                if (state.VerifiedPlayerId != 0 && playerId != state.VerifiedPlayerId)
+                // VerifiedPlayerId is 0 until this peer's inventory report arrives (possible with an admin bypass).
+                if (state.VerifiedPlayerId == 0 || playerId != state.VerifiedPlayerId)
                 {
                     Plugin.Log.LogWarning(
                         $"Ignored skill sync with mismatched player ID ({playerId} != {state.VerifiedPlayerId}) from {GetPeerLabel(state.Peer)}.");
@@ -492,35 +518,40 @@ namespace ValheimHCMod
             }
         }
 
-        public static void BroadcastForeignWorldShout(string playerName, Vector3 position, string message)
+        public static void BroadcastAlert(string message)
         {
             if (string.IsNullOrWhiteSpace(message))
                 return;
 
-            Plugin.Log.LogWarning($"BROADCASTING FOREIGN WORLD ALERT ({playerName}): {message}");
-
-            if (ZRoutedRpc.instance == null)
-                return;
+            Plugin.Log.LogWarning($"BROADCASTING ALERT: {message}");
 
             // 1. Center-screen banner to every player currently in the world.
-            ZRoutedRpc.instance.InvokeRoutedRPC(
+            ZRoutedRpc.instance?.InvokeRoutedRPC(
                 ZRoutedRpc.Everybody,
                 "ShowMessage",
                 (int)MessageHud.MessageType.Center,
                 message);
 
-            // 2. Global Shout chat message to every player in the world so it persists in chat history.
-            var serverUser = new UserInfo
+            // 2. Chat line so it persists in chat history. This uses our own RPC because the game drops
+            //    "ChatMessage" shouts whose sender is not a real platform user, such as the server.
+            foreach (var state in PeersByRpc.Values)
             {
-                Name = "HC SERVER"
-            };
-            ZRoutedRpc.instance.InvokeRoutedRPC(
-                ZRoutedRpc.Everybody,
-                "ChatMessage",
-                position,
-                (int)Talker.Type.Shout,
-                serverUser,
-                message);
+                if (!state.HasClientHello)
+                    continue;
+
+                var pkg = new ZPackage();
+                pkg.Write(message);
+                state.Peer.m_rpc.Invoke(OriginConstants.RpcAlert, pkg);
+            }
+
+            ClientVerificationManager.ShowAlertInChat(message); // no-op on a dedicated server
+        }
+
+        private static void MarkVerified(PeerVerificationState state, long playerId, string playerName)
+        {
+            state.Verified = true;
+            state.VerifiedPlayerId = playerId;
+            state.VerifiedPlayerName = playerName;
         }
 
         private static void DenyPeer(PeerVerificationState state, string reason)
