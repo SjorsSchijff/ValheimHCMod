@@ -35,6 +35,18 @@ namespace ValheimHCMod.Core
             return $"[HC ALERT] {safeName} tried to join after entering another world ({worldCountLabel} detected) and was denied access!";
         }
 
+        /// <summary>For characters that carry items from elsewhere while their save shows no visit to another world.</summary>
+        public string BuildForeignItemsShout(string playerName)
+        {
+            if (Allowed)
+                return string.Empty;
+
+            string safeName = string.IsNullOrWhiteSpace(playerName) ? "A player" : playerName.Trim();
+            string item = string.IsNullOrWhiteSpace(Violations[0].DisplayName) ? Violations[0].CanonicalItemId : Violations[0].DisplayName;
+            string more = Violations.Count > 1 ? $", +{Violations.Count - 1} more" : string.Empty;
+            return $"[HC ALERT] {safeName} tried to join with items that were not made on this server ({item}{more}) and was denied access!";
+        }
+
         public string BuildUserFacingReason(int maxItemsToList = 6)
         {
             if (Allowed)

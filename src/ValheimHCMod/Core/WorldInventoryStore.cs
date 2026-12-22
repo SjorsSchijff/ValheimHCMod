@@ -69,20 +69,59 @@ namespace ValheimHCMod.Core
             }
         }
 
+        /// <summary>Drops a character's record, so what they carry at their next join becomes their first one.</summary>
+        public void Forget(long playerId)
+        {
+            lock (_gate)
+            {
+                if (_entries.ContainsKey(playerId))
+                {
+                    Replace(playerId, null);
+                }
+            }
+        }
+
         private void Save(long playerId, string playerName, long session, long sequence, InventorySnapshot items)
         {
             if (playerId == 0)
                 return;
 
-            _entries[playerId] = new Entry
+            Replace(playerId, new Entry
             {
                 PlayerName = (playerName ?? string.Empty).Replace('|', '_').Replace('\r', ' ').Replace('\n', ' ').Trim(),
                 UpdatedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
                 Session = session,
                 Sequence = sequence,
                 Items = items
-            };
-            PersistToDisk();
+            });
+        }
+
+        /// <summary>Changes memory and disk together: if writing fails, memory goes back to what is on disk.</summary>
+        private void Replace(long playerId, Entry? entry)
+        {
+            _entries.TryGetValue(playerId, out Entry? previous);
+            Set(playerId, entry);
+            try
+            {
+                PersistToDisk();
+            }
+            catch
+            {
+                Set(playerId, previous);
+                throw;
+            }
+        }
+
+        private void Set(long playerId, Entry? entry)
+        {
+            if (entry == null)
+            {
+                _entries.Remove(playerId);
+            }
+            else
+            {
+                _entries[playerId] = entry;
+            }
         }
 
         private void LoadFromDisk()

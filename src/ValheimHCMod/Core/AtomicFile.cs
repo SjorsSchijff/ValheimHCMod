@@ -8,7 +8,12 @@ namespace ValheimHCMod.Core
         /// <summary>A crash halfway leaves the old file intact: losing a ledger would lock out or let in everyone.</summary>
         public static void WriteAllText(string path, string text)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            string? directory = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
             string tempPath = path + ".tmp";
             File.WriteAllText(tempPath, text, Encoding.UTF8);
 

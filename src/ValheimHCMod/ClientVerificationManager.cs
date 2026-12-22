@@ -25,6 +25,8 @@ namespace ValheimHCMod
         private static int _nextStampRequestId = 1;
         private static InventorySealSession? _sealSession;
         private static long _hostSession;
+        private static long _submittedPlayerId;
+        private static int _serverProtocolVersion;
 
         public static bool ServerHasMod { get; private set; }
         public static long ActiveWorldUid { get; private set; }
@@ -64,6 +66,8 @@ namespace ValheimHCMod
             ClientHelloSent = false;
             ServerNonce = string.Empty;
             _sealSession = null;
+            _submittedPlayerId = 0;
+            _serverProtocolVersion = 0;
             PendingStamps.Clear();
             SubmittedItems.Clear();
         }
@@ -205,12 +209,19 @@ namespace ValheimHCMod
             string hostName = player.GetPlayerName() ?? "Host";
             var records = BuildInventoryRecords(player);
             var skills = ItemStampHelper.BuildSkillEntries(player);
-            JoinCheckResult? check = Plugin.ModConfig.Enabled.Value
-                ? ServerVerificationManager.CheckJoin(playerId, records, ReadVisitedWorldUids(), skills, ReadInventorySeal(player))
-                : null;
+            bool enabled = Plugin.ModConfig.Enabled.Value;
+            JoinCheckResult? check = ServerVerificationManager.CheckJoin(
+                playerId, records, ReadVisitedWorldUids(), skills, ReadInventorySeal(player));
 
-            if (check != null && Plugin.ModConfig.EnforceOnHost.Value)
+            if (enabled && Plugin.ModConfig.EnforceOnHost.Value)
             {
+                if (check == null)
+                {
+                    Plugin.Log.LogError("Host denied access by EnforceOnHost: this world's records are unavailable (see earlier errors).");
+                    DenyLocalClient("Access denied: this world's own records cannot be read. See the BepInEx log for details.");
+                    return;
+                }
+
                 // Without EnforceOnHost there is nothing to announce: the host is alone when they spawn.
                 if (Plugin.ModConfig.AnnounceForeignWorldVisitors.Value)
                 {
@@ -228,7 +239,12 @@ namespace ValheimHCMod
 
             if (check != null)
             {
-                ApplyGrandfatherGrants(player.GetInventory(), check.Items.GrandfatherGrants);
+                if (enabled)
+                {
+                    ApplyGrandfatherGrants(player.GetInventory(), check.Items.GrandfatherGrants);
+                }
+
+                // Also while disabled, so that turning the checks on later does not deny honest players.
                 byte[] sealKey = ServerVerificationManager.RecordAcceptedCharacter(
                     playerId, hostName, records, skills, check, out _hostSession);
                 _sealSession = new InventorySealSession(sealKey, worldUid, playerId, _hostSession);
@@ -317,6 +333,7 @@ namespace ValheimHCMod
                 $"Submitting {records.Count} inventory item(s) and {skills.Count} skill(s) to server for HC verification.");
             serverRpc.Invoke(OriginConstants.RpcVerifyInventory, pkg);
 
+            _submittedPlayerId = playerId;
             SubmittedItems.Clear();
             SubmittedItems.AddRange(player.GetInventory().GetAllItems());
         }
@@ -421,6 +438,7 @@ namespace ValheimHCMod
                 string nonce = pkg.ReadString();
 
                 ServerHasMod = true;
+                _serverProtocolVersion = protocolVersion;
                 ActiveWorldUid = worldUid;
                 ActiveScope = scope;
                 ServerNonce = nonce;
@@ -444,13 +462,16 @@ namespace ValheimHCMod
 
         private static void RPC_VerifyResult(ZRpc rpc, ZPackage pkg)
         {
+            bool allowed;
+            string reason;
+            var grants = new List<GrandfatherGrant>();
+            long inventorySession = 0;
+            byte[] sealKey = Array.Empty<byte>();
             try
             {
-                bool allowed = pkg.ReadBool();
-                string reason = pkg.ReadString();
+                allowed = pkg.ReadBool();
+                reason = pkg.ReadString();
                 int grantCount = pkg.ReadInt();
-
-                var grants = new List<GrandfatherGrant>(grantCount > 0 && grantCount < 10000 ? grantCount : 0);
                 for (int i = 0; i < grantCount; i++)
                 {
                     grants.Add(new GrandfatherGrant
@@ -463,15 +484,28 @@ namespace ValheimHCMod
                     });
                 }
 
-                long inventorySession = pkg.ReadLong();
-                byte[] sealKey = pkg.ReadByteArray();
+                if (_serverProtocolVersion >= OriginConstants.InventorySealProtocolVersion)
+                {
+                    inventorySession = pkg.ReadLong();
+                    sealKey = pkg.ReadByteArray();
+                }
+            }
+            catch (Exception ex)
+            {
+                // Leave instead of waiting forever: until an answer arrives the player cannot interact or save.
+                Plugin.Log.LogError($"Failed to parse VerifyResult: {ex.Message}");
+                DenyLocalClient($"The server's answer could not be read. Make sure you and the server have the same version of {OriginConstants.PluginName}.");
+                return;
+            }
 
+            try
+            {
                 if (allowed)
                 {
-                    if (inventorySession != 0 && Player.m_localPlayer != null)
+                    // The player object can be missing right now, for example when they died while waiting.
+                    if (inventorySession != 0)
                     {
-                        _sealSession = new InventorySealSession(
-                            sealKey, ActiveWorldUid, ResolvePlayerId(Player.m_localPlayer), inventorySession);
+                        _sealSession = new InventorySealSession(sealKey, ActiveWorldUid, _submittedPlayerId, inventorySession);
                     }
 
                     if (grants.Count > 0 && Player.m_localPlayer != null)
@@ -496,7 +530,7 @@ namespace ValheimHCMod
             }
             catch (Exception ex)
             {
-                Plugin.Log.LogError($"Failed to parse VerifyResult: {ex.Message}");
+                Plugin.Log.LogError($"Failed to apply the server's verification result: {ex}");
             }
         }
 

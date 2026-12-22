@@ -80,8 +80,9 @@ namespace ValheimHCMod
         }
 
         /// <summary>Checks a joining character, or returns null if the server's own records are unavailable.</summary>
+        /// <param name="inventorySeal">The seal from the character save, or null if the client is too old to have one.</param>
         public static JoinCheckResult? CheckJoin(
-            long playerId, List<ItemOriginRecord> items, List<long> visitedWorldUids, List<SkillEntry> skills, string inventorySeal)
+            long playerId, List<ItemOriginRecord> items, List<long> visitedWorldUids, List<SkillEntry> skills, string? inventorySeal)
         {
             var signer = GetOrInitSigner(out long worldUid);
             var skillStore = GetOrInitSkillStore(out _);
@@ -93,7 +94,9 @@ namespace ValheimHCMod
             bool playedHereBefore = skillStore.TryGetSnapshot(playerId, out _);
             return new JoinCheckResult(
                 new InventoryOriginValidator(worldUid, signer, policy).Validate(items, visitedWorldUids),
-                new InventoryChangeValidator(inventoryStore, signer, worldUid, policy).Validate(playerId, items, inventorySeal, playedHereBefore),
+                inventorySeal == null
+                    ? new InventoryChangeResult()
+                    : new InventoryChangeValidator(inventoryStore, signer, worldUid, policy).Validate(playerId, items, inventorySeal, playedHereBefore),
                 new SkillProgressionValidator(skillStore, policy).Validate(playerId, skills));
         }
 
@@ -108,6 +111,16 @@ namespace ValheimHCMod
             session = GetOrInitInventoryStore()!.BeginSession(
                 playerId, playerName, InventorySnapshot.FromItems(items), check.Inventory.SealedSession);
             return GetOrInitSigner(out long worldUid)!.DeriveSealKey(worldUid, playerId, session);
+        }
+
+        /// <summary>
+        /// For clients that cannot report their inventory, which only get in when checks are waived or optional.
+        /// Their old record would be outdated after this session, so their next checked join starts a new one.
+        /// </summary>
+        private static void RecordOutdatedClient(long playerId, string playerName, List<SkillEntry> skills)
+        {
+            GetOrInitSkillStore(out _)!.SaveSnapshot(playerId, playerName, skills);
+            GetOrInitInventoryStore()!.Forget(playerId);
         }
 
         public static void RecordSavedInventory(long playerId, string playerName, long session, string sealText)
@@ -419,7 +432,8 @@ namespace ValheimHCMod
                 }
 
                 var skills = ItemStampHelper.DeserializeSkills(pkg);
-                string inventorySeal = pkg.ReadString();
+                bool reportsInventory = state.ClientProtocolVersion >= OriginConstants.InventorySealProtocolVersion;
+                string? inventorySeal = reportsInventory ? pkg.ReadString() : null;
                 bool enabled = Plugin.ModConfig.Enabled.Value;
 
                 if (enabled && !string.Equals(nonce, state.Nonce, StringComparison.Ordinal))
@@ -468,7 +482,17 @@ namespace ValheimHCMod
                     return;
                 }
 
-                byte[] sealKey = RecordAcceptedCharacter(playerId, playerName, items, skills, check, out long session);
+                long session = 0;
+                byte[]? sealKey = null;
+                if (reportsInventory)
+                {
+                    sealKey = RecordAcceptedCharacter(playerId, playerName, items, skills, check, out session);
+                }
+                else
+                {
+                    RecordOutdatedClient(playerId, playerName, skills);
+                }
+
                 MarkVerified(state, playerId, playerName);
                 state.InventorySession = session;
 
@@ -601,14 +625,7 @@ namespace ValheimHCMod
 
         private static void SendAlert(string message)
         {
-            // 1. Center-screen banner to every player currently in the world.
-            ZRoutedRpc.instance?.InvokeRoutedRPC(
-                EverybodyTarget,
-                "ShowMessage",
-                (int)MessageHud.MessageType.Center,
-                message);
-
-            // 2. Chat line so it persists in chat history. This uses our own RPC because the game drops
+            // 1. Chat line so it persists in chat history. This uses our own RPC because the game drops
             //    "ChatMessage" shouts whose sender is not a real platform user, such as the server.
             foreach (var state in PeersByRpc.Values)
             {
@@ -621,6 +638,14 @@ namespace ValheimHCMod
             }
 
             ClientVerificationManager.ShowAlertInChat(message); // no-op on a dedicated server
+
+            // 2. Center-screen banner to every player currently in the world. Last, because it relies on the game's
+            //    own message: if an update breaks that, the chat line has already been sent.
+            ZRoutedRpc.instance?.InvokeRoutedRPC(
+                EverybodyTarget,
+                "ShowMessage",
+                (int)MessageHud.MessageType.Center,
+                message);
         }
 
         private static void MarkVerified(PeerVerificationState state, long playerId, string playerName)

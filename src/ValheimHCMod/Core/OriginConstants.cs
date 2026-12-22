@@ -7,9 +7,12 @@ namespace ValheimHCMod.Core
     {
         public const string PluginGuid = "com.valheimhcmod.worldorigin";
         public const string PluginName = "ValheimHCMod";
-        public const string PluginVersion = "1.1.0";
+        public const string PluginVersion = "1.1.1";
 
         public const int ProtocolVersion = 3;
+
+        /// <summary>First protocol version in which the inventory seal and its session are exchanged on join.</summary>
+        public const int InventorySealProtocolVersion = 3;
 
         public const string CustomDataWorldIdKey = "ValheimHCMod.WorldId";
         public const string CustomDataSignatureKey = "ValheimHCMod.Sig";

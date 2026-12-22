@@ -30,15 +30,23 @@ namespace ValheimHCMod.Core
             return string.Join("\n\n", reasons.Where(reason => reason.Length > 0));
         }
 
-        /// <summary>The alert for everyone on the server, or an empty string if there is nothing to report.</summary>
+        /// <summary>
+        /// The alert for everyone on the server, or an empty string if there is nothing to report. A visit to another
+        /// world is always mentioned, whatever else is wrong.
+        /// </summary>
         public string BuildShout(string playerName)
         {
-            if (!Skills.Allowed)
-                return Skills.BuildSkillTamperShout(playerName);
+            string shout = !Skills.Allowed ? Skills.BuildSkillTamperShout(playerName) : Inventory.BuildShout(playerName);
+            if (shout.Length > 0)
+            {
+                return Items.HasForeignWorldHistory
+                    ? $"{shout} This character has also entered another world."
+                    : shout;
+            }
 
-            return Inventory.Allowed
+            return Items.HasForeignWorldHistory
                 ? Items.BuildForeignWorldShout(playerName)
-                : Inventory.BuildShout(playerName);
+                : Items.BuildForeignItemsShout(playerName);
         }
 
         public IEnumerable<string> DescribeViolations()

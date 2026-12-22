@@ -216,6 +216,32 @@ namespace ValheimHCMod.Tests
         }
 
         [Fact]
+        public void FailedWrite_LeavesMemoryAsItWasOnDisk()
+        {
+            var save = PlayAndLeave(Item("Wood", 5));
+            Assert.True(_server.TryGet(PlayerId, out var before));
+
+            Directory.CreateDirectory(_server.LedgerFilePath + ".tmp"); // makes the write fail
+            Assert.ThrowsAny<Exception>(() => _server.BeginSession(PlayerId, "Bjorn", InventorySnapshot.FromItems(save.Items)));
+            Assert.ThrowsAny<Exception>(() => _server.BeginSession(PlayerId + 1, "Astrid", InventorySnapshot.StartingItems()));
+
+            Assert.True(_server.TryGet(PlayerId, out var after));
+            Assert.Same(before, after);
+            Assert.False(_server.TryGet(PlayerId + 1, out _));
+        }
+
+        [Fact]
+        public void ForgottenCharacter_StartsANewRecordAtTheNextJoin_AlsoAfterRestart()
+        {
+            var save = PlayAndLeave(Item("Wood", 5)) with { Items = new[] { Item("Wood", 60) } };
+            Assert.False(Check(save).Allowed);
+            _server.Forget(PlayerId);
+            RestartServer();
+            Join(save);
+            Assert.False(Check(save with { Items = new[] { Item("Wood", 61) } }).Allowed);
+        }
+
+        [Fact]
         public void Messages_NameTheItemAndTheAllowedAmount()
         {
             var save = PlayAndLeave(Item("Wood", 1));
