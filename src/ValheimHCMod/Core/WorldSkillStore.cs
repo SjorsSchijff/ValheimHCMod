@@ -142,8 +142,6 @@ namespace ValheimHCMod.Core
 
         private void PersistToDiskLocked()
         {
-            Directory.CreateDirectory(_directoryPath);
-
             var sb = new StringBuilder();
             sb.AppendLine("# ValheimHCMod Skill Ledger v1");
             sb.AppendLine("# Format: playerId|playerName|updatedUtc|skillTypeId=level,...");
@@ -170,19 +168,7 @@ namespace ValheimHCMod.Core
                 sb.AppendLine();
             }
 
-            string targetPath = LedgerFilePath;
-            string tempPath = targetPath + ".tmp";
-            File.WriteAllText(tempPath, sb.ToString(), Encoding.UTF8);
-
-            // Replace atomically: losing the ledger would lock out every player with trained skills.
-            if (File.Exists(targetPath))
-            {
-                File.Replace(tempPath, targetPath, null);
-            }
-            else
-            {
-                File.Move(tempPath, targetPath);
-            }
+            AtomicFile.WriteAllText(LedgerFilePath, sb.ToString());
         }
 
         private static string SanitizeField(string? value)

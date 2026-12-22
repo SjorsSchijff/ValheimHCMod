@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using Mono.Cecil;
+using Mono.Cecil.Cil;
 using Xunit;
 
 namespace ValheimHCMod.Tests
@@ -69,6 +70,46 @@ namespace ValheimHCMod.Tests
             }
 
             Assert.Empty(missing);
+        }
+
+        /// <summary>
+        /// A field can still exist but have become a constant or changed type, which only fails when the code runs.
+        /// </summary>
+        [RequiresGameFact]
+        public void EveryGameFieldIsStillUsableTheWayThePluginUsesIt()
+        {
+            using var plugin = LoadPlugin();
+            var problems = new List<string>();
+            int fields = 0;
+
+            foreach (var method in plugin.GetTypes().SelectMany(t => t.Methods).Where(m => m.HasBody))
+            {
+                foreach (var instruction in method.Body.Instructions)
+                {
+                    if (instruction.Operand is not FieldReference reference || reference.DeclaringType.Scope == plugin)
+                        continue;
+
+                    FieldDefinition? field;
+                    try
+                    {
+                        field = reference.Resolve();
+                    }
+                    catch (AssemblyResolutionException)
+                    {
+                        continue; // BepInEx and Harmony do not ship with the game.
+                    }
+
+                    fields++;
+                    bool usedAsStatic = instruction.OpCode.Code is Code.Ldsfld or Code.Ldsflda or Code.Stsfld;
+                    if (field == null || field.IsLiteral || field.IsStatic != usedAsStatic ||
+                        (!reference.DeclaringType.IsGenericInstance && // there the type is written as "!0" instead of its name
+                         field.FieldType.FullName != reference.FieldType.FullName))
+                        problems.Add($"{method.DeclaringType.Name}.{method.Name} -> {reference.FullName}");
+                }
+            }
+
+            Assert.Empty(problems);
+            Assert.True(fields > 10, $"Only {fields} field uses found; the test is not looking at the plugin properly.");
         }
 
         [RequiresGameFact]

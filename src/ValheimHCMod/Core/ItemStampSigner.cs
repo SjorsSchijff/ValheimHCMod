@@ -24,13 +24,23 @@ namespace ValheimHCMod.Core
         public string ComputeSignature(long worldUid, string canonicalItemId, long crafterId)
         {
             string normalizedItemId = NormalizeItemId(canonicalItemId);
-            string payload = StampPayloadFormatter.Format(worldUid, normalizedItemId, crafterId);
-            byte[] payloadBytes = Encoding.UTF8.GetBytes(payload);
+            return Convert.ToBase64String(ComputeHash(StampPayloadFormatter.Format(worldUid, normalizedItemId, crafterId)));
+        }
 
+        /// <summary>
+        /// Key that lets one character seal their inventory during one session. The "seal" prefix keeps these keys
+        /// apart from item signatures, which any verified player can request.
+        /// </summary>
+        public byte[] DeriveSealKey(long worldUid, long playerId, long session)
+        {
+            return ComputeHash(string.Format(CultureInfo.InvariantCulture, "seal|{0}|{1}|{2}", worldUid, playerId, session));
+        }
+
+        private byte[] ComputeHash(string payload)
+        {
             using (var hmac = new HMACSHA256(_secretKey))
             {
-                byte[] hash = hmac.ComputeHash(payloadBytes);
-                return Convert.ToBase64String(hash);
+                return hmac.ComputeHash(Encoding.UTF8.GetBytes(payload));
             }
         }
 

@@ -13,22 +13,20 @@ namespace ValheimHCMod
         internal static ManualLogSource Log { get; private set; } = null!;
         internal static ModConfig ModConfig { get; private set; } = null!;
 
-        private Harmony? _harmony;
-
         private void Awake()
         {
             Log = Logger;
             ModConfig = new ModConfig(Config);
 
-            _harmony = new Harmony(OriginConstants.PluginGuid);
+            var harmony = new Harmony(OriginConstants.PluginGuid);
             try
             {
-                _harmony.PatchAll(Assembly.GetExecutingAssembly());
+                harmony.PatchAll(Assembly.GetExecutingAssembly());
             }
             catch (Exception ex)
             {
                 // Half-applied patches would look installed without protecting anything.
-                _harmony.UnpatchSelf();
+                harmony.UnpatchSelf();
                 Log.LogError($"{OriginConstants.PluginName} v{OriginConstants.PluginVersion} is NOT ACTIVE: it is incompatible with this version of Valheim. {ex}");
                 return;
             }
@@ -38,7 +36,8 @@ namespace ValheimHCMod
 
         private void OnDestroy()
         {
-            _harmony?.UnpatchSelf();
+            // Keep the patches: without them a running server would silently let everyone in.
+            Log.LogInfo($"{OriginConstants.PluginName} plugin object destroyed (normal when the game closes); checks stay active.");
         }
     }
 }

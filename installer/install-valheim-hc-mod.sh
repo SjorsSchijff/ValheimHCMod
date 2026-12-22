@@ -15,7 +15,7 @@
 set -euo pipefail
 
 MOD_NAME="ValheimHCMod"
-MOD_VERSION="1.0.1"
+MOD_VERSION="1.1.0"
 DLL_NAME="ValheimHCMod.dll"
 CONFIG_NAME="com.valheimhcmod.worldorigin.cfg"
 

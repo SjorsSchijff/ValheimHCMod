@@ -18,6 +18,13 @@ A **BepInEx 5** mod for Valheim 1.0 (server + client) that stamps items with a *
    - The server records each character's skill levels in `BepInEx/config/ValheimHCMod/skills_<WorldUID>.dat` on join, skill level-up, death, periodic save, and logout/quit.
    - If a player logs out, trains skills in a local savegame (e.g. on a training dummy), and rejoins — or joins for the first time with pre-trained skills — the server denies access, displays the offending skill levels, and broadcasts an `[HC ALERT]` to everyone in the world (if `AnnounceForeignWorldVisitors` is on).
 
+5. **Inventory Record (Anti-Resource-Import Protection):**
+   - Stamps cannot protect stacks: Valheim ignores them when it merges items, so 49 local wood added to 1 stamped wood would look like 50 stamped wood. The server therefore also remembers **how many of each item (per quality level)** every character carries.
+   - Every time the game saves the character, the client stores a list of the carried items inside that same save (`Player.m_customData`), signed with a key the server only issues for the current session. The list and the inventory are written together, so crashes and lost connections cannot make them disagree. Once the save is on disk, the client also sends the list to the server, which keeps it in `BepInEx/config/ValheimHCMod/inventories_<WorldUID>.dat`.
+   - On join, the server compares the inventory with the newest list it can trust (the save's or its own). **Anything extra means no access**: more of a resource, a new item, or an upgraded one. Having less is fine.
+   - **New characters** can only bring the starting tunic and torch. **Characters that already played here before v1.1.0** keep what they carry at their first join after the update; that inventory becomes their first record.
+   - Not covered: durability (gear can be repaired elsewhere), and duplicating items by deliberately putting back the save from just before a crash or lost connection.
+
 ## Installation
 
 ### Windows players: the installer (Recommended)
@@ -51,10 +58,11 @@ Install BepInExPack_Valheim, then run `./installer/install-valheim-hc-mod.sh`. I
 | `AllowStartingItems` | `true` | In `AllItems` mode, allow default starting `ArmorRagsChest` and `Torch` without a stamp. |
 | `AnnounceForeignWorldVisitors` | `true` | Broadcast a center-screen banner and chat alert to everyone in the world if a joining character has visited another world, even if all items in their bag are from this server. |
 | `RejectForeignWorldHistory` | `false` | Optional extra check: also deny access if the character's `PlayerProfile.m_worldData` contains visits to another world UID. |
+| `CheckInventoryChanges` | `true` | Remember what each character carries, and deny access if they come back with more than when they left. Paused while `GrandfatherExistingItems = true`. |
 | `CheckSkillTampering` | `true` | Record skill levels on the server during play & on logout, and deny access if skills increased offline (e.g. local training dummy). |
 | `SkillLevelTolerance` | `1.0` | Allowed skill buffer above the server's last recorded snapshot (prevents false positives on sudden crashes; set to `0` for strict exact matching). |
 | `MaxFirstJoinSkillLevel` | `1.0` | Max skill level allowed on a character's first-ever join to the HC server (set to `-1` or enable `GrandfatherExistingItems` when migrating an existing server). |
-| `GrandfatherExistingItems` | `false` | Migration mode for existing worlds: automatically signs unstamped items on join (still rejects items stamped by a different world). Turn off after migrating. |
+| `GrandfatherExistingItems` | `false` | Migration mode for existing worlds: automatically signs unstamped items and accepts whatever characters carry on join (still rejects items stamped by a different world). Turn off after migrating. |
 | `BypassForAdmins` | `false` | Allow players listed in `adminlist.txt` to bypass verification. |
 | `EnforceOnHost` | `false` | Enforce join checks on a listen-server / single-player host (items the host obtains in this world are always stamped regardless). |
 | `ShowOriginTooltip` | `true` | Show a subtle world-origin status line on item tooltips. |
@@ -74,7 +82,17 @@ dotnet test tests/ValheimHCMod.Tests/ValheimHCMod.Tests.csproj
 
 The newest `ValheimGameLibs` package is 0.221.4, so the mod compiles against that and looks up the methods that changed in Valheim 1.0 at runtime. The `GameCompatibilityTests` check the built DLL against your installed copy of Valheim; **run them after every game update**. They are skipped if Valheim is not found; set `VALHEIM_MANAGED` to the game's `Managed` folder if it is in a non-default location.
 
+## Letting Someone Back In
+
+If a player is blocked by mistake (for example because the game could not write their last save), stop the server and delete their line from `inventories_<WorldUID>.dat` (items) or `skills_<WorldUID>.dat` (skills) in `BepInEx/config/ValheimHCMod/`:
+
+- **Items:** they may join with whatever they carry, as long as their line in the skills file is still there. Unstamped crafted items also need `GrandfatherExistingItems = true` for that join.
+- **Skills:** without a line they count as a first join, so also set `MaxFirstJoinSkillLevel = -1` for that join.
+
+All players and the server need the same protocol version, so update everyone when moving to v1.1.0.
+
 ## Notes & Security Caveat
 
 - **Back up your server's `BepInEx/config/ValheimHCMod/world_<WorldUID>.key`** alongside your `.db` / `.fwl` world backups. If the key file is lost or replaced, previously stamped items from that world will no longer verify, and `GrandfatherExistingItems` does not help because it only signs *unstamped* items. If the key file is damaged, the server refuses joins and logs an error instead of replacing it.
+- Back up `inventories_<WorldUID>.dat` and `skills_<WorldUID>.dat` too. Without them, the server falls back to the signed list in each character save, and characters with trained skills are treated as new.
 - Because Valheim saves characters locally on the client, HMAC-signed stamping prevents accidental world-hopping and `.fch` save editing; against someone actively tampering with the client mod binary, pair with server-side character storage (e.g., `ServerCharacters` + `AzuAntiCheat`).

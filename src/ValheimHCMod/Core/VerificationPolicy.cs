@@ -19,6 +19,7 @@ namespace ValheimHCMod.Core
         public bool AllowStartingItems { get; set; } = true;
         public bool RejectForeignWorldHistory { get; set; } = false;
         public bool GrandfatherExistingItems { get; set; } = false;
+        public bool CheckInventoryChanges { get; set; } = true;
         public bool CheckSkillTampering { get; set; } = true;
         public float SkillLevelTolerance { get; set; } = 1.0f;
         public float MaxFirstJoinSkillLevel { get; set; } = 1.0f;

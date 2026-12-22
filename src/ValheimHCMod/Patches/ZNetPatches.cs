@@ -30,6 +30,14 @@ namespace ValheimHCMod.Patches
             }
         }
 
+        // The client's first message in every session. Our own client hello always follows it.
+        [HarmonyPatch(nameof(ZNet.RPC_ServerHandshake))]
+        [HarmonyPrefix]
+        private static void RPC_ServerHandshake_Prefix(ZRpc rpc)
+        {
+            ServerVerificationManager.BeginSession(rpc);
+        }
+
         [HarmonyPatch(nameof(ZNet.SendPeerInfo))]
         [HarmonyPrefix]
         private static void SendPeerInfo_Prefix(ZNet __instance, ZRpc rpc)

@@ -7,12 +7,15 @@ namespace ValheimHCMod.Core
     {
         public const string PluginGuid = "com.valheimhcmod.worldorigin";
         public const string PluginName = "ValheimHCMod";
-        public const string PluginVersion = "1.0.1";
+        public const string PluginVersion = "1.1.0";
 
-        public const int ProtocolVersion = 2;
+        public const int ProtocolVersion = 3;
 
         public const string CustomDataWorldIdKey = "ValheimHCMod.WorldId";
         public const string CustomDataSignatureKey = "ValheimHCMod.Sig";
+
+        /// <summary>Followed by the world UID: a character can play on more than one server with this mod.</summary>
+        public const string CustomDataInventorySealPrefix = "ValheimHCMod.Inventory.";
 
         public const string RpcServerHello = "ValheimHCMod_ServerHello";
         public const string RpcClientHello = "ValheimHCMod_ClientHello";
@@ -21,6 +24,7 @@ namespace ValheimHCMod.Core
         public const string RpcRequestStamp = "ValheimHCMod_RequestStamp";
         public const string RpcStampResponse = "ValheimHCMod_StampResponse";
         public const string RpcSyncSkills = "ValheimHCMod_SyncSkills";
+        public const string RpcInventorySaved = "ValheimHCMod_InventorySaved";
         public const string RpcAlert = "ValheimHCMod_Alert";
 
         public static readonly HashSet<string> DefaultStartingPrefabs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)

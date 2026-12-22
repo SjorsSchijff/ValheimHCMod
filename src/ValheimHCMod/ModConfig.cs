@@ -12,6 +12,7 @@ namespace ValheimHCMod
         public ConfigEntry<bool> AllowStartingItems { get; }
         public ConfigEntry<bool> AnnounceForeignWorldVisitors { get; }
         public ConfigEntry<bool> RejectForeignWorldHistory { get; }
+        public ConfigEntry<bool> CheckInventoryChanges { get; }
         public ConfigEntry<bool> CheckSkillTampering { get; }
         public ConfigEntry<float> SkillLevelTolerance { get; }
         public ConfigEntry<float> MaxFirstJoinSkillLevel { get; }
@@ -64,6 +65,12 @@ namespace ValheimHCMod
                 false,
                 "Optional extra check: also deny access if the character's PlayerProfile.m_worldData shows visits to another world UID.");
 
+            CheckInventoryChanges = config.Bind(
+                "General",
+                "CheckInventoryChanges",
+                true,
+                "Remember what each character carries (including resources), and deny access if they come back with more than when they left. New characters can only bring the starting tunic and torch. Not checked while GrandfatherExistingItems = true.");
+
             CheckSkillTampering = config.Bind(
                 "Skills",
                 "CheckSkillTampering",
@@ -86,7 +93,7 @@ namespace ValheimHCMod
                 "General",
                 "GrandfatherExistingItems",
                 false,
-                "Migration mode for existing worlds: automatically signs unstamped items on join (still rejects items stamped by a different world). Disable after migrating.");
+                "Migration mode for existing worlds: automatically signs unstamped items and accepts whatever characters carry on join (still rejects items stamped by a different world). Disable after migrating.");
 
             BypassForAdmins = config.Bind(
                 "General",
@@ -115,6 +122,7 @@ namespace ValheimHCMod
                 AllowStartingItems = AllowStartingItems.Value,
                 RejectForeignWorldHistory = RejectForeignWorldHistory.Value,
                 GrandfatherExistingItems = GrandfatherExistingItems.Value,
+                CheckInventoryChanges = CheckInventoryChanges.Value,
                 CheckSkillTampering = CheckSkillTampering.Value,
                 SkillLevelTolerance = SkillLevelTolerance.Value,
                 MaxFirstJoinSkillLevel = MaxFirstJoinSkillLevel.Value

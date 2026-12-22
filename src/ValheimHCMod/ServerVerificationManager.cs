@@ -23,6 +23,7 @@ namespace ValheimHCMod
         public float DisconnectAt { get; set; } = -1f;
         public long VerifiedPlayerId { get; set; }
         public string VerifiedPlayerName { get; set; } = string.Empty;
+        public long InventorySession { get; set; }
 
         public PeerVerificationState(ZNetPeer peer, string nonce)
         {
@@ -33,11 +34,17 @@ namespace ValheimHCMod
 
     public static class ServerVerificationManager
     {
+        // Same value as ZRoutedRpc.Everybody. That was a static field in 0.221.4 and is a constant in 1.0, so
+        // code compiled against the field crashes at runtime.
+        private const long EverybodyTarget = 0L;
+
         private static readonly Dictionary<ZRpc, PeerVerificationState> PeersByRpc = new Dictionary<ZRpc, PeerVerificationState>();
         private static long _signerWorldUid;
         private static ItemStampSigner? _cachedSigner;
         private static long _skillStoreWorldUid;
         private static WorldSkillStore? _cachedSkillStore;
+        private static long _inventoryStoreWorldUid;
+        private static WorldInventoryStore? _cachedInventoryStore;
 
         public static void Reset()
         {
@@ -46,6 +53,77 @@ namespace ValheimHCMod
             _cachedSigner = null;
             _skillStoreWorldUid = 0;
             _cachedSkillStore = null;
+            _inventoryStoreWorldUid = 0;
+            _cachedInventoryStore = null;
+        }
+
+        private static WorldInventoryStore? GetOrInitInventoryStore()
+        {
+            long worldUid = ZNet.instance != null && ZNet.instance.IsServer() ? ZNet.instance.GetWorldUID() : 0;
+            if (worldUid == 0)
+                return null;
+
+            if (_cachedInventoryStore != null && _inventoryStoreWorldUid == worldUid)
+                return _cachedInventoryStore;
+
+            try
+            {
+                _cachedInventoryStore = new WorldInventoryStore(Path.Combine(Paths.ConfigPath, OriginConstants.PluginName), worldUid);
+                _inventoryStoreWorldUid = worldUid;
+                return _cachedInventoryStore;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogError($"Cannot load the inventory ledger for world UID {worldUid}: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>Checks a joining character, or returns null if the server's own records are unavailable.</summary>
+        public static JoinCheckResult? CheckJoin(
+            long playerId, List<ItemOriginRecord> items, List<long> visitedWorldUids, List<SkillEntry> skills, string inventorySeal)
+        {
+            var signer = GetOrInitSigner(out long worldUid);
+            var skillStore = GetOrInitSkillStore(out _);
+            var inventoryStore = GetOrInitInventoryStore();
+            if (signer == null || skillStore == null || inventoryStore == null)
+                return null;
+
+            var policy = Plugin.ModConfig.BuildPolicy();
+            bool playedHereBefore = skillStore.TryGetSnapshot(playerId, out _);
+            return new JoinCheckResult(
+                new InventoryOriginValidator(worldUid, signer, policy).Validate(items, visitedWorldUids),
+                new InventoryChangeValidator(inventoryStore, signer, worldUid, policy).Validate(playerId, items, inventorySeal, playedHereBefore),
+                new SkillProgressionValidator(skillStore, policy).Validate(playerId, skills));
+        }
+
+        /// <summary>
+        /// Records what an accepted character has now, as the starting point for their next join.
+        /// Call only after <see cref="CheckJoin"/> returned a result.
+        /// </summary>
+        public static byte[] RecordAcceptedCharacter(
+            long playerId, string playerName, List<ItemOriginRecord> items, List<SkillEntry> skills, JoinCheckResult check, out long session)
+        {
+            GetOrInitSkillStore(out _)!.SaveSnapshot(playerId, playerName, skills);
+            session = GetOrInitInventoryStore()!.BeginSession(
+                playerId, playerName, InventorySnapshot.FromItems(items), check.Inventory.SealedSession);
+            return GetOrInitSigner(out long worldUid)!.DeriveSealKey(worldUid, playerId, session);
+        }
+
+        public static void RecordSavedInventory(long playerId, string playerName, long session, string sealText)
+        {
+            var signer = GetOrInitSigner(out long worldUid);
+            var store = GetOrInitInventoryStore();
+            if (signer == null || store == null)
+                return;
+
+            if (!InventorySeal.TryOpen(sealText, signer, worldUid, playerId, out var seal) || seal!.Session != session)
+            {
+                Plugin.Log.LogWarning($"Ignored an inventory report from {playerName} that does not belong to their current session.");
+                return;
+            }
+
+            store.Record(playerId, playerName, seal);
         }
 
         public static WorldSkillStore? GetOrInitSkillStore(out long worldUid)
@@ -147,6 +225,22 @@ namespace ValheimHCMod
             peer.m_rpc.Register<ZPackage>(OriginConstants.RpcVerifyInventory, RPC_VerifyInventory);
             peer.m_rpc.Register<ZPackage>(OriginConstants.RpcRequestStamp, RPC_RequestStamp);
             peer.m_rpc.Register<ZPackage>(OriginConstants.RpcSyncSkills, RPC_SyncSkills);
+            peer.m_rpc.Register<ZPackage>(OriginConstants.RpcInventorySaved, RPC_InventorySaved);
+        }
+
+        /// <summary>
+        /// Starts verification from scratch. Called for every handshake rather than for every new connection:
+        /// a player who rejoins within about 90 seconds of a lost connection gets their old crossplay connection
+        /// back, and its previous approval must not carry over to whatever they did in between.
+        /// </summary>
+        public static void BeginSession(ZRpc rpc)
+        {
+            ZNetPeer? peer = ZNet.instance != null && ZNet.instance.IsServer() ? ZNet.instance.GetPeer(rpc) : null;
+            if (peer == null)
+                return;
+
+            // A reused connection still has the previous character, which would start the timeout before loading.
+            peer.m_characterID = ZDOID.None;
 
             string nonce = GenerateNonce();
             var state = new PeerVerificationState(peer, nonce);
@@ -315,13 +409,6 @@ namespace ValheimHCMod
                 long playerId = pkg.ReadLong();
                 string playerName = pkg.ReadString();
 
-                if (!Plugin.ModConfig.Enabled.Value)
-                {
-                    MarkVerified(state, playerId, playerName);
-                    SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: null);
-                    return;
-                }
-
                 var items = ItemStampHelper.DeserializeRecords(pkg);
 
                 int worldHistoryCount = pkg.ReadInt();
@@ -332,103 +419,64 @@ namespace ValheimHCMod
                 }
 
                 var skills = ItemStampHelper.DeserializeSkills(pkg);
+                string inventorySeal = pkg.ReadString();
+                bool enabled = Plugin.ModConfig.Enabled.Value;
 
-                if (!string.Equals(nonce, state.Nonce, StringComparison.Ordinal))
+                if (enabled && !string.Equals(nonce, state.Nonce, StringComparison.Ordinal))
                 {
                     Plugin.Log.LogWarning($"Denying {playerName} ({GetPeerLabel(state.Peer)}): verification nonce mismatch.");
                     DenyPeer(state, "Access denied: invalid verification session nonce.");
                     return;
                 }
 
-                var signer = GetOrInitSigner(out long worldUid);
-                var skillStore = GetOrInitSkillStore(out _);
-                if (signer == null || skillStore == null || worldUid == 0)
+                JoinCheckResult? check = CheckJoin(playerId, items, visitedWorldUids, skills, inventorySeal);
+                if (check == null)
                 {
-                    Plugin.Log.LogError($"Denying {playerName} ({GetPeerLabel(state.Peer)}): signing key or skill ledger unavailable (see earlier errors).");
+                    if (!enabled)
+                    {
+                        MarkVerified(state, playerId, playerName);
+                        SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: null);
+                        return;
+                    }
+
+                    Plugin.Log.LogError($"Denying {playerName} ({GetPeerLabel(state.Peer)}): the server's own records are unavailable (see earlier errors).");
                     DenyPeer(state, "Access denied: the server cannot verify inventories right now. Please contact the server admin.");
                     return;
                 }
 
-                var policy = Plugin.ModConfig.BuildPolicy();
-                var itemValidator = new InventoryOriginValidator(worldUid, signer, policy);
-                var itemResult = itemValidator.Validate(items, visitedWorldUids);
+                // Even when nothing is enforced, keep the records current so that turning checks on later is safe.
+                bool waived = !enabled || IsAdminBypass(state.Peer);
 
-                var skillValidator = new SkillProgressionValidator(skillStore, policy);
-                var skillResult = skillValidator.Validate(playerId, skills);
-
-                if (IsAdminBypass(state.Peer))
+                // Tell everyone if this character entered another world (even when every item in their bag is from
+                // this server), or brings items or skills from outside it.
+                if (enabled && Plugin.ModConfig.AnnounceForeignWorldVisitors.Value)
                 {
-                    if (Plugin.ModConfig.AnnounceForeignWorldVisitors.Value && itemResult.HasForeignWorldHistory)
+                    BroadcastAlert(waived
+                        ? check.Items.BuildForeignWorldShout(playerName, admitted: true)
+                        : check.BuildShout(playerName));
+                }
+
+                if (!waived && !check.Allowed)
+                {
+                    Plugin.Log.LogWarning($"Denying access to {playerName} ({GetPeerLabel(state.Peer)}):");
+                    foreach (string violation in check.DescribeViolations())
                     {
-                        BroadcastAlert(itemResult.BuildForeignWorldShout(playerName, admitted: true));
+                        Plugin.Log.LogWarning($"  - {violation}");
                     }
 
-                    MarkVerified(state, playerId, playerName);
-                    skillStore.SaveSnapshot(playerId, playerName, skills);
-                    SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: null);
+                    DenyPeer(state, check.BuildUserFacingReason());
                     return;
                 }
 
-                bool allowed = itemResult.Allowed && skillResult.Allowed;
-
-                // Always yell out to everyone in the world if this character entered another world
-                // (even when every item in their bag is from the HC server) or trained skills outside the server.
-                if (Plugin.ModConfig.AnnounceForeignWorldVisitors.Value)
-                {
-                    if (!skillResult.Allowed)
-                    {
-                        BroadcastAlert(skillResult.BuildSkillTamperShout(playerName));
-                    }
-                    else if (itemResult.HasForeignWorldHistory)
-                    {
-                        BroadcastAlert(itemResult.BuildForeignWorldShout(playerName));
-                    }
-                }
-
-                if (!allowed)
-                {
-                    var reasons = new List<string>();
-                    if (!itemResult.Allowed)
-                    {
-                        reasons.Add(itemResult.BuildUserFacingReason());
-                        Plugin.Log.LogWarning(
-                            $"Denying access to {playerName} ({GetPeerLabel(state.Peer)}): {itemResult.Violations.Count} item/world violation(s).");
-                        foreach (var v in itemResult.Violations)
-                        {
-                            Plugin.Log.LogWarning($"  - [{v.Reason}] {v.CanonicalItemId} ({v.DisplayName}): {v.Detail}");
-                        }
-                    }
-
-                    if (!skillResult.Allowed)
-                    {
-                        reasons.Add(skillResult.BuildUserFacingReason());
-                        Plugin.Log.LogWarning(
-                            $"Denying access to {playerName} ({GetPeerLabel(state.Peer)}): {skillResult.Violations.Count} skill tampering violation(s).");
-                        foreach (var sv in skillResult.Violations)
-                        {
-                            Plugin.Log.LogWarning($"  - [SkillTamper] {sv.SkillName}: {sv.CurrentLevel:F1} vs recorded {sv.RecordedLevel:F1}");
-                        }
-                    }
-
-                    DenyPeer(state, string.Join("\n\n", reasons));
-                    return;
-                }
-
+                byte[] sealKey = RecordAcceptedCharacter(playerId, playerName, items, skills, check, out long session);
                 MarkVerified(state, playerId, playerName);
-                skillStore.SaveSnapshot(playerId, playerName, skills);
+                state.InventorySession = session;
 
-                if (itemResult.GrandfatherGrants.Count > 0)
-                {
-                    Plugin.Log.LogInfo(
-                        $"Verified {playerName} ({GetPeerLabel(state.Peer)}) with {itemResult.GrandfatherGrants.Count} grandfathered item(s) and {skills.Count} skill(s) recorded.");
-                }
-                else
-                {
-                    Plugin.Log.LogInfo(
-                        $"Verified {playerName} ({GetPeerLabel(state.Peer)}): {items.Count} item(s) and {skills.Count} skill(s) passed.");
-                }
-
-                SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants: itemResult.GrandfatherGrants);
+                var grants = waived ? null : check.Items.GrandfatherGrants;
+                Plugin.Log.LogInfo(
+                    $"Verified {playerName} ({GetPeerLabel(state.Peer)}): {items.Count} item(s) and {skills.Count} skill(s) " +
+                    (waived ? "recorded without checks." : $"passed, {grants!.Count} item(s) grandfathered."));
+                SendVerifyResult(rpc, allowed: true, reason: string.Empty, grants, session, sealKey);
             }
             catch (Exception ex)
             {
@@ -518,6 +566,21 @@ namespace ValheimHCMod
             }
         }
 
+        private static void RPC_InventorySaved(ZRpc rpc, ZPackage pkg)
+        {
+            if (!PeersByRpc.TryGetValue(rpc, out var state) || !state.Verified || state.Denied || state.InventorySession == 0)
+                return;
+
+            try
+            {
+                RecordSavedInventory(state.VerifiedPlayerId, state.VerifiedPlayerName, state.InventorySession, pkg.ReadString());
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"Could not record the inventory of {GetPeerLabel(state.Peer)}: {ex.Message}");
+            }
+        }
+
         public static void BroadcastAlert(string message)
         {
             if (string.IsNullOrWhiteSpace(message))
@@ -525,9 +588,22 @@ namespace ValheimHCMod
 
             Plugin.Log.LogWarning($"BROADCASTING ALERT: {message}");
 
+            try
+            {
+                SendAlert(message);
+            }
+            catch (Exception ex)
+            {
+                // An alert that cannot be shown must not decide whether someone gets in.
+                Plugin.Log.LogError($"Could not send the alert: {ex}");
+            }
+        }
+
+        private static void SendAlert(string message)
+        {
             // 1. Center-screen banner to every player currently in the world.
             ZRoutedRpc.instance?.InvokeRoutedRPC(
-                ZRoutedRpc.Everybody,
+                EverybodyTarget,
                 "ShowMessage",
                 (int)MessageHud.MessageType.Center,
                 message);
@@ -567,7 +643,8 @@ namespace ValheimHCMod
             state.DisconnectAt = Time.realtimeSinceStartup + delaySeconds;
         }
 
-        private static void SendVerifyResult(ZRpc rpc, bool allowed, string reason, List<GrandfatherGrant>? grants)
+        private static void SendVerifyResult(ZRpc rpc, bool allowed, string reason, List<GrandfatherGrant>? grants,
+            long inventorySession = 0, byte[]? sealKey = null)
         {
             var pkg = new ZPackage();
             pkg.Write(allowed);
@@ -586,6 +663,9 @@ namespace ValheimHCMod
                     pkg.Write(g.Signature ?? string.Empty);
                 }
             }
+
+            pkg.Write(inventorySession);
+            pkg.Write(sealKey ?? Array.Empty<byte>());
 
             rpc.Invoke(OriginConstants.RpcVerifyResult, pkg);
         }

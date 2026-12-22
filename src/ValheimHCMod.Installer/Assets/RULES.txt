@@ -3,10 +3,10 @@
 # These match the mod's default settings. Change them if you change the server's config.
 
 * Start with a new character
-The first time you join, none of your skills may be above level 1.
+The first time you join, none of your skills may be above level 1, and you can only carry the starting tunic and torch.
 
 * Only bring items from this server
-Gear and food made in another world are not allowed. If you carry any when you join, you can't get in.
+The server remembers what you carry, including wood, ore and berries. If you come back with more than you left with, you can't get in.
 
 * Only train your skills on this server
 The server remembers your skill levels. If they went up somewhere else, for example on a training dummy in your own world, that character is blocked.

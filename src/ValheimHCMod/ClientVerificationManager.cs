@@ -23,6 +23,8 @@ namespace ValheimHCMod
         private static readonly Dictionary<int, PendingStampRequest> PendingStamps = new Dictionary<int, PendingStampRequest>();
         private static readonly List<ItemDrop.ItemData> SubmittedItems = new List<ItemDrop.ItemData>();
         private static int _nextStampRequestId = 1;
+        private static InventorySealSession? _sealSession;
+        private static long _hostSession;
 
         public static bool ServerHasMod { get; private set; }
         public static long ActiveWorldUid { get; private set; }
@@ -61,6 +63,7 @@ namespace ValheimHCMod
             VerificationSubmitted = false;
             ClientHelloSent = false;
             ServerNonce = string.Empty;
+            _sealSession = null;
             PendingStamps.Clear();
             SubmittedItems.Clear();
         }
@@ -105,7 +108,7 @@ namespace ValheimHCMod
 
             if (!ServerHasMod)
             {
-                // Connected to a server that does not run ValheimHCMod; stay inactive.
+                Plugin.Log.LogWarning($"This server does not run {OriginConstants.PluginName} (or did not announce it); nothing is checked or stamped.");
                 IsVerified = true;
                 IsAwaitingVerification = false;
                 return;
@@ -198,63 +201,39 @@ namespace ValheimHCMod
             if (IsVerified)
                 return;
 
-            var signer = ServerVerificationManager.GetOrInitSigner(out worldUid);
-            var skillStore = ServerVerificationManager.GetOrInitSkillStore(out _);
-            if (!Plugin.ModConfig.Enabled.Value || signer == null || skillStore == null || worldUid == 0)
-            {
-                IsVerified = true;
-                IsAwaitingVerification = false;
-                return;
-            }
-
             long playerId = ResolvePlayerId(player);
             string hostName = player.GetPlayerName() ?? "Host";
             var records = BuildInventoryRecords(player);
-            var visitedWorlds = ReadVisitedWorldUids();
             var skills = ItemStampHelper.BuildSkillEntries(player);
-            var policy = Plugin.ModConfig.BuildPolicy();
+            JoinCheckResult? check = Plugin.ModConfig.Enabled.Value
+                ? ServerVerificationManager.CheckJoin(playerId, records, ReadVisitedWorldUids(), skills, ReadInventorySeal(player))
+                : null;
 
-            var itemValidator = new InventoryOriginValidator(worldUid, signer, policy);
-            var itemResult = itemValidator.Validate(records, visitedWorlds);
-
-            var skillValidator = new SkillProgressionValidator(skillStore, policy);
-            var skillResult = skillValidator.Validate(playerId, skills);
-
-            if (Plugin.ModConfig.AnnounceForeignWorldVisitors.Value)
+            if (check != null && Plugin.ModConfig.EnforceOnHost.Value)
             {
-                if (!skillResult.Allowed && Plugin.ModConfig.EnforceOnHost.Value)
+                // Without EnforceOnHost there is nothing to announce: the host is alone when they spawn.
+                if (Plugin.ModConfig.AnnounceForeignWorldVisitors.Value)
                 {
-                    ServerVerificationManager.BroadcastAlert(skillResult.BuildSkillTamperShout(hostName));
+                    ServerVerificationManager.BroadcastAlert(check.BuildShout(hostName));
                 }
-                else if (itemResult.HasForeignWorldHistory)
+
+                if (!check.Allowed)
                 {
-                    bool admitted = itemResult.Allowed || !Plugin.ModConfig.EnforceOnHost.Value;
-                    ServerVerificationManager.BroadcastAlert(itemResult.BuildForeignWorldShout(hostName, admitted));
+                    string reason = check.BuildUserFacingReason();
+                    Plugin.Log.LogWarning($"Host denied access by EnforceOnHost: {reason}");
+                    DenyLocalClient(reason);
+                    return;
                 }
             }
 
-            if (!Plugin.ModConfig.EnforceOnHost.Value)
+            if (check != null)
             {
-                ApplyGrandfatherGrants(player.GetInventory(), itemResult.GrandfatherGrants);
-                skillStore.SaveSnapshot(playerId, hostName, skills);
-                IsVerified = true;
-                IsAwaitingVerification = false;
-                return;
+                ApplyGrandfatherGrants(player.GetInventory(), check.Items.GrandfatherGrants);
+                byte[] sealKey = ServerVerificationManager.RecordAcceptedCharacter(
+                    playerId, hostName, records, skills, check, out _hostSession);
+                _sealSession = new InventorySealSession(sealKey, worldUid, playerId, _hostSession);
             }
 
-            if (!itemResult.Allowed || !skillResult.Allowed)
-            {
-                var reasons = new List<string>();
-                if (!itemResult.Allowed) reasons.Add(itemResult.BuildUserFacingReason());
-                if (!skillResult.Allowed) reasons.Add(skillResult.BuildUserFacingReason());
-                string reason = string.Join("\n\n", reasons);
-                Plugin.Log.LogWarning($"Host denied access by EnforceOnHost: {reason}");
-                DenyLocalClient(reason);
-                return;
-            }
-
-            ApplyGrandfatherGrants(player.GetInventory(), itemResult.GrandfatherGrants);
-            skillStore.SaveSnapshot(playerId, hostName, skills);
             IsVerified = true;
             IsAwaitingVerification = false;
             PendingDisconnectMessage = null;
@@ -332,6 +311,7 @@ namespace ValheimHCMod
             }
 
             ItemStampHelper.SerializeSkills(pkg, skills);
+            pkg.Write(ReadInventorySeal(player));
 
             Plugin.Log.LogInfo(
                 $"Submitting {records.Count} inventory item(s) and {skills.Count} skill(s) to server for HC verification.");
@@ -376,6 +356,46 @@ namespace ValheimHCMod
             return records;
         }
 
+        private static string InventorySealKey => OriginConstants.CustomDataInventorySealPrefix + ActiveWorldUid;
+
+        private static string ReadInventorySeal(Player player)
+        {
+            return player.m_customData.TryGetValue(InventorySealKey, out string seal) ? seal : string.Empty;
+        }
+
+        /// <summary>
+        /// Runs right before a character is written to its save data, so the list of carried items always matches the
+        /// inventory next to it. In other worlds there is no session and the last list from this server stays as it is.
+        /// </summary>
+        public static void SealInventoryBeforeSave(Player player)
+        {
+            if (_sealSession != null && IsVerified && ReferenceEquals(player, Player.m_localPlayer))
+            {
+                player.m_customData[InventorySealKey] = _sealSession.Seal(InventorySnapshot.FromItems(BuildInventoryRecords(player)));
+            }
+        }
+
+        /// <summary>
+        /// Tells the server which inventory is now on disk. Not earlier: after a crash the player comes back with the
+        /// previous save, which must still match the server's record.
+        /// </summary>
+        public static void ReportSavedInventory(PlayerProfile profile)
+        {
+            if (_sealSession == null || !IsVerified || _sealSession.LastSeal.Length == 0 || ZNet.instance == null)
+                return;
+
+            if (ZNet.instance.IsServer())
+            {
+                ServerVerificationManager.RecordSavedInventory(
+                    profile.GetPlayerID(), profile.GetName(), _hostSession, _sealSession.LastSeal);
+                return;
+            }
+
+            var pkg = new ZPackage();
+            pkg.Write(_sealSession.LastSeal);
+            ZNet.instance.GetServerRPC()?.Invoke(OriginConstants.RpcInventorySaved, pkg);
+        }
+
         private static List<long> ReadVisitedWorldUids()
         {
             var result = new List<long>();
@@ -404,6 +424,14 @@ namespace ValheimHCMod
                 ActiveWorldUid = worldUid;
                 ActiveScope = scope;
                 ServerNonce = nonce;
+
+                if (protocolVersion != OriginConstants.ProtocolVersion)
+                {
+                    // Shown by the connection error dialog if the server turns us away because of it.
+                    PendingDisconnectMessage =
+                        $"This server uses a different version of {OriginConstants.PluginName} than you (v{OriginConstants.PluginVersion}). " +
+                        "Install the newest version, or ask the server admin to update the server.";
+                }
 
                 Plugin.Log.LogInfo(
                     $"Server has {OriginConstants.PluginName} (proto {protocolVersion}, world {worldUid}, scope {scope}).");
@@ -435,8 +463,17 @@ namespace ValheimHCMod
                     });
                 }
 
+                long inventorySession = pkg.ReadLong();
+                byte[] sealKey = pkg.ReadByteArray();
+
                 if (allowed)
                 {
+                    if (inventorySession != 0 && Player.m_localPlayer != null)
+                    {
+                        _sealSession = new InventorySealSession(
+                            sealKey, ActiveWorldUid, ResolvePlayerId(Player.m_localPlayer), inventorySession);
+                    }
+
                     if (grants.Count > 0 && Player.m_localPlayer != null)
                     {
                         ApplyGrandfatherGrants(Player.m_localPlayer.GetInventory(), grants);

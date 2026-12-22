@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -13,7 +14,16 @@ namespace ValheimHCMod.Patches
             if (__result == null)
                 return;
 
-            ClientVerificationManager.OnLocalPlayerSpawned(__result);
+            try
+            {
+                ClientVerificationManager.OnLocalPlayerSpawned(__result);
+            }
+            catch (Exception ex)
+            {
+                // The game repeats the spawn every tick until SpawnPlayer returns normally. Without a completed
+                // check the player stays unverified, so a server still disconnects them.
+                Plugin.Log.LogError($"World-origin check failed at spawn: {ex}");
+            }
         }
     }
 
@@ -135,6 +145,42 @@ namespace ValheimHCMod.Patches
             if (__instance?.m_player != null && ReferenceEquals(__instance.m_player, Player.m_localPlayer))
             {
                 ClientVerificationManager.SyncCurrentSkillsToServer(__instance.m_player, "death");
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(Player), nameof(Player.Save))]
+    public static class PlayerSaveSealPatch
+    {
+        private static void Prefix(Player __instance)
+        {
+            try
+            {
+                ClientVerificationManager.SealInventoryBeforeSave(__instance);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogError($"Could not add the item list to the character save: {ex}"); // never block a save
+            }
+        }
+    }
+
+    // Not PlayerProfile.Save: that only forwards to this method and is small enough to be inlined past a patch.
+    [HarmonyPatch(typeof(PlayerProfile), nameof(PlayerProfile.SavePlayerToDisk))]
+    public static class PlayerProfileSavedPatch
+    {
+        private static void Postfix(PlayerProfile __instance, bool __result)
+        {
+            if (!__result || Game.instance == null || !ReferenceEquals(__instance, Game.instance.GetPlayerProfile()))
+                return;
+
+            try
+            {
+                ClientVerificationManager.ReportSavedInventory(__instance);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogError($"Could not report the saved items to the server: {ex}");
             }
         }
     }
